@@ -988,6 +988,7 @@ export async function reviewEditRequest(
             from_agent_id: editReq.agent_id,
             to_agent_id: t.to_agent_id,
             amount: Number(t.amount) || 0,
+            created_at: `${targetDate}T12:00:00Z`,
           }));
 
           const { error: insertTransfersError } = await supabaseAdmin
@@ -1107,11 +1108,22 @@ export async function reviewEditRequest(
 
       // Insert new transfers if they exist in requested changes
       if (resolvedChanges.transfers && resolvedChanges.transfers.length > 0) {
+        // Transfers belong to the expense day, not the approval day
+        const { data: expenseDateRow } = await supabaseAdmin
+          .from("daily_expenses")
+          .select("expense_date")
+          .eq("id", resolvedExpenseId)
+          .single();
+        const transferCreatedAt = expenseDateRow?.expense_date
+          ? `${expenseDateRow.expense_date}T12:00:00Z`
+          : undefined;
+
         const transfersToInsert = resolvedChanges.transfers.map((t: any) => ({
           expense_id: resolvedExpenseId,
           from_agent_id: editReq.agent_id,
           to_agent_id: t.to_agent_id,
           amount: Number(t.amount) || 0,
+          ...(transferCreatedAt ? { created_at: transferCreatedAt } : {}),
         }));
 
         const { error: insertTransfersError } = await supabaseAdmin

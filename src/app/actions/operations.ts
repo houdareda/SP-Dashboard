@@ -112,6 +112,80 @@ async function createNotification(userId: string, title: string, message: string
 }
 
 /**
+ * Sums marketing expenses from the dynamic object, falling back to legacy columns.
+ */
+function sumMarketing(
+  obj?: Record<string, any> | null,
+  m1?: number | null,
+  m2?: number | null,
+  m3?: number | null
+): number {
+  if (obj && typeof obj === "object" && Object.keys(obj).length > 0) {
+    return Object.values(obj).reduce((a: number, b: any) => a + (Number(b) || 0), 0);
+  }
+  return (Number(m1) || 0) + (Number(m2) || 0) + (Number(m3) || 0);
+}
+
+/**
+ * Server-side validation of expenses amounts & custody transfers.
+ * - No negative / non-finite amounts
+ * - No transfer to self, no duplicated receivers, transfer amount > 0
+ * - Total transfers must not exceed the custody available (after this report's own expenses)
+ *
+ * `custodyBeforeReport` = agent custody excluding the effect of this report.
+ */
+function validateExpenseAndTransfers(params: {
+  userId: string;
+  totalAmount: number;
+  personalExpense: number;
+  marketingValues: number[];
+  transfers: { toAgentId: string; amount: number }[];
+  custodyBeforeReport: number;
+}): string | null {
+  const { userId, totalAmount, personalExpense, marketingValues, transfers, custodyBeforeReport } = params;
+
+  const isBad = (n: unknown) => typeof n !== "number" || !Number.isFinite(n) || n < 0;
+
+  if (isBad(totalAmount) || isBad(personalExpense) || marketingValues.some(isBad)) {
+    return "المصروفات يجب أن تكون أرقاماً صحيحة وغير سالبة.";
+  }
+
+  const seen = new Set<string>();
+  let transfersSum = 0;
+  for (const t of transfers) {
+    if (typeof t.amount !== "number" || !Number.isFinite(t.amount) || t.amount <= 0) {
+      return "مبلغ تحويل العهدة يجب أن يكون أكبر من الصفر.";
+    }
+    if (t.toAgentId === userId) {
+      return "لا يمكنك تحويل العهدة لنفسك.";
+    }
+    if (seen.has(t.toAgentId)) {
+      return "لا يمكن تحويل العهدة لنفس الزميل أكثر من مرة في نفس التقرير. يرجى دمج المبالغ في تحويل واحد.";
+    }
+    seen.add(t.toAgentId);
+    transfersSum += t.amount;
+  }
+
+  if (transfersSum > 0) {
+    const expensesSum = personalExpense + marketingValues.reduce((a, b) => a + b, 0);
+    const availableForTransfers = Math.max(0, custodyBeforeReport - expensesSum);
+    if (transfersSum - availableForTransfers > 0.001) {
+      return `إجمالي تحويلات العهدة (${transfersSum.toLocaleString("en-US")} ج.م) أكبر من العهدة المتاحة لك (${availableForTransfers.toLocaleString("en-US")} ج.م) بعد خصم مصروفات هذا التقرير.`;
+    }
+  }
+
+  return null;
+}
+
+/**
+ * Transfers belong to the expense day chosen by the agent, not the day the report was submitted.
+ * Noon UTC keeps the same calendar day in Egypt (UTC+2/+3) and in UTC-based date filters.
+ */
+function transferTimestampForExpenseDate(expenseDate: string): string {
+  return `${expenseDate}T12:00:00Z`;
+}
+
+/**
  * Action: Submit a fund request
  */
 export async function submitFundRequest(input: FundRequestInput, passwordConfirm?: string) {
@@ -596,6 +670,26 @@ export async function submitDailyExpenses(input: DailyExpensesInput, passwordCon
       };
     }
 
+    // 2-B. Validate amounts & custody transfers on the server
+    {
+      const mObjForCheck = marketingExpenses || {};
+      const marketingValuesForCheck = Object.keys(mObjForCheck).length > 0
+        ? Object.values(mObjForCheck).map((v) => Number(v))
+        : [marketing1, marketing2, marketing3].map((v) => Number(v ?? 0));
+      const custodyBefore = await getAgentCurrentCustody(user.id);
+      const validationError = validateExpenseAndTransfers({
+        userId: user.id,
+        totalAmount: Number(totalAmount),
+        personalExpense: Number(personalExpense),
+        marketingValues: marketingValuesForCheck,
+        transfers: transfers || [],
+        custodyBeforeReport: custodyBefore,
+      });
+      if (validationError) {
+        return { success: false, error: validationError };
+      }
+    }
+
     // 3. Password validation
     if (!user.email) {
       return { success: false, error: "لم يتم العثور على البريد الإلكتروني للمستخدم." };
@@ -701,6 +795,7 @@ export async function submitDailyExpenses(input: DailyExpensesInput, passwordCon
         from_agent_id: user.id,
         to_agent_id: t.toAgentId,
         amount: t.amount,
+        created_at: transferTimestampForExpenseDate(expenseDate),
       }));
 
       const { error: transfersInsertError } = await supabaseAdmin
@@ -876,6 +971,41 @@ export async function submitEditExpenseRequest(
 
     if (transError) {
       console.error("Error fetching original transfers for change check:", transError);
+    }
+
+    // 2-B. Validate amounts & custody transfers on the server
+    {
+      const reqMForCheck = requestedChanges.marketingExpenses || {};
+      const marketingValuesForCheck = Object.keys(reqMForCheck).length > 0
+        ? Object.values(reqMForCheck).map((v) => Number(v))
+        : [requestedChanges.marketing1, requestedChanges.marketing2, requestedChanges.marketing3].map((v) => Number(v ?? 0));
+
+      // Custody as if this report didn't exist: add back its own expenses & sent transfers
+      const currentCustody = await getAgentCurrentCustody(originalExpense.agent_id);
+      const originalSpent =
+        (Number(originalExpense.personal_expense) || 0) +
+        sumMarketing(
+          originalExpense.marketing_expenses,
+          originalExpense.marketing_1,
+          originalExpense.marketing_2,
+          originalExpense.marketing_3
+        ) +
+        (originalTransfers || []).reduce((s, t) => s + (Number(t.amount) || 0), 0);
+
+      const validationError = validateExpenseAndTransfers({
+        userId: originalExpense.agent_id,
+        totalAmount: Number(requestedChanges.totalAmount),
+        personalExpense: Number(requestedChanges.personalExpense),
+        marketingValues: marketingValuesForCheck,
+        transfers: (requestedChanges.transfers || []).map((t) => ({
+          toAgentId: t.to_agent_id,
+          amount: Number(t.amount),
+        })),
+        custodyBeforeReport: currentCustody + originalSpent,
+      });
+      if (validationError) {
+        return { success: false, error: validationError };
+      }
     }
 
     // Compare fields

@@ -25,6 +25,7 @@ import {
   Moon,
   Check,
   Layers,
+  MinusCircle,
 } from "lucide-react";
 
 interface NotificationItem {
@@ -205,6 +206,12 @@ export default function Sidebar({
       name: "أرصدة العهد والمحافظ",
       path: "/dashboard/management/agents-custody",
       icon: Wallet,
+      allowedRoles: ["admin", "senioragent"],
+    },
+    {
+      name: "الخصومات",
+      path: "/dashboard/management/deductions",
+      icon: MinusCircle,
       allowedRoles: ["admin", "senioragent"],
     },
     {

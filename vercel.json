@@ -1,0 +1,6 @@
+{
+  "crons": [
+    { "path": "/api/cron/late-expenses", "schedule": "0 0 * * *" },
+    { "path": "/api/cron/late-expenses", "schedule": "0 1 * * *" }
+  ]
+}
