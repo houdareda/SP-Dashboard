@@ -74,3 +74,38 @@ export async function sendLateExpenseEmail(params: {
     html,
   });
 }
+
+/**
+ * Sends a Shift Point Payment Receipt (Payslip) email to an agent.
+ */
+export async function sendPayrollReceiptEmail(params: {
+  to: string;
+  cc?: string;
+  subject?: string;
+  html: string;
+}): Promise<void> {
+  const user = process.env.SMTP_USER;
+  const pass = (process.env.SMTP_PASS || "").replace(/\s+/g, "");
+  if (!user || !pass) {
+    throw new Error("SMTP_USER / SMTP_PASS are not configured.");
+  }
+
+  const port = Number(process.env.SMTP_PORT) || 465;
+  const transporter = nodemailer.createTransport({
+    host: process.env.SMTP_HOST || "smtp.gmail.com",
+    port,
+    secure: port === 465,
+    auth: { user, pass },
+  });
+
+  const cleanTo = params.to.replace(/\s+/g, "").trim();
+  const cleanCc = (params.cc || "").replace(/\s+/g, "").trim();
+
+  await transporter.sendMail({
+    from: `"${process.env.SMTP_FROM_NAME || "Shift Point"}" <${user}>`,
+    to: cleanTo,
+    ...(cleanCc ? { cc: cleanCc } : {}),
+    subject: params.subject || "Receipt for Payment - Shift Point",
+    html: params.html,
+  });
+}

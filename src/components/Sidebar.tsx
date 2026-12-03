@@ -26,6 +26,7 @@ import {
   Check,
   Layers,
   MinusCircle,
+  Banknote,
 } from "lucide-react";
 
 interface NotificationItem {
@@ -213,6 +214,12 @@ export default function Sidebar({
       path: "/dashboard/management/deductions",
       icon: MinusCircle,
       allowedRoles: ["admin", "senioragent"],
+    },
+    {
+      name: "الرواتب",
+      path: "/dashboard/admin/payroll",
+      icon: Banknote,
+      allowedRoles: ["admin"],
     },
     {
       name: "سجل العمليات",
