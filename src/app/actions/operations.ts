@@ -178,6 +178,31 @@ function validateExpenseAndTransfers(params: {
 }
 
 /**
+ * Verifies every transfer recipient exists and has an active account (is_active = true).
+ */
+async function verifyActiveTransferRecipients(agentIds: string[]): Promise<string | null> {
+  const uniqueIds = Array.from(new Set(agentIds.filter(Boolean)));
+  if (uniqueIds.length === 0) return null;
+
+  const { data: recipients, error } = await supabaseAdmin
+    .from("profiles")
+    .select("id, full_name, is_active")
+    .in("id", uniqueIds);
+
+  if (error) return "حدث خطأ أثناء التحقق من حسابات المستلمين.";
+
+  const map = new Map<string, any>((recipients || []).map((r: any) => [r.id, r]));
+  for (const id of uniqueIds) {
+    const rec = map.get(id);
+    if (!rec) return "أحد الموظفين المحددين للتحويل غير موجود.";
+    if (rec.is_active === false) {
+      return `لا يمكن تحويل عهدة للموظف (${rec.full_name}) لأن حسابه موقوف حالياً.`;
+    }
+  }
+  return null;
+}
+
+/**
  * Transfers belong to the expense day chosen by the agent, not the day the report was submitted.
  * Noon UTC keeps the same calendar day in Egypt (UTC+2/+3) and in UTC-based date filters.
  */
@@ -688,6 +713,12 @@ export async function submitDailyExpenses(input: DailyExpensesInput, passwordCon
       if (validationError) {
         return { success: false, error: validationError };
       }
+      const recipientError = await verifyActiveTransferRecipients(
+        (transfers || []).map((t) => t.toAgentId)
+      );
+      if (recipientError) {
+        return { success: false, error: recipientError };
+      }
     }
 
     // 3. Password validation
@@ -1005,6 +1036,12 @@ export async function submitEditExpenseRequest(
       });
       if (validationError) {
         return { success: false, error: validationError };
+      }
+      const recipientError = await verifyActiveTransferRecipients(
+        (requestedChanges.transfers || []).map((t) => t.to_agent_id)
+      );
+      if (recipientError) {
+        return { success: false, error: recipientError };
       }
     }
 

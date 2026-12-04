@@ -47,24 +47,39 @@ export async function runLateExpenseCheck(now: Date = new Date()): Promise<LateC
   if (agentsError) throw new Error(`Failed to load agents: ${agentsError.message}`);
 
   // 2. Who already covered the target day (submitted report, or a pending past-date request)
-  const [{ data: reports, error: reportsError }, { data: pendingReqs, error: pendingError }] =
-    await Promise.all([
-      supabaseAdmin.from("daily_expenses").select("agent_id").eq("expense_date", targetDate),
-      supabaseAdmin
-        .from("edit_expense_requests")
-        .select("agent_id, requested_changes")
-        .eq("status", "pending"),
-    ]);
+  //    AND who has been active in the last 30 days (at least 1 expense in the past 30 days)
+  const thirtyDaysAgo = addDays(targetDate, -30);
+  const [
+    { data: reports, error: reportsError },
+    { data: pendingReqs, error: pendingError },
+    { data: recentActivity, error: recentError },
+  ] = await Promise.all([
+    supabaseAdmin.from("daily_expenses").select("agent_id").eq("expense_date", targetDate),
+    supabaseAdmin
+      .from("edit_expense_requests")
+      .select("agent_id, requested_changes")
+      .eq("status", "pending"),
+    supabaseAdmin
+      .from("daily_expenses")
+      .select("agent_id")
+      .gte("expense_date", thirtyDaysAgo)
+      .lte("expense_date", targetDate),
+  ]);
 
   if (reportsError) throw new Error(`Failed to load expenses: ${reportsError.message}`);
   if (pendingError) throw new Error(`Failed to load pending requests: ${pendingError.message}`);
+  if (recentError) throw new Error(`Failed to load recent activity: ${recentError.message}`);
 
+  const recentlyActive = new Set<string>((recentActivity || []).map((r: any) => r.agent_id));
   const covered = new Set<string>((reports || []).map((r: any) => r.agent_id));
   (pendingReqs || []).forEach((r: any) => {
     if (r.requested_changes?.expense_date === targetDate) covered.add(r.agent_id);
   });
 
-  const lateAgents = (agents || []).filter((a: any) => !covered.has(a.id));
+  // Skip agents with zero expenses in the last 30 days (treated as inactive)
+  const lateAgents = (agents || []).filter(
+    (a: any) => recentlyActive.has(a.id) && !covered.has(a.id)
+  );
   const cycleStart = getCycleStart(targetDate);
 
   // 3. Create penalty rows (idempotent)

@@ -754,6 +754,16 @@ export async function sendPayrollEmailSingle(entryId: string, forceResend: boole
     ]);
 
     if (!rawEntry) return { success: false, error: "سجل الموظف غير موجود." };
+
+    const { data: agentProf } = await supabaseAdmin
+      .from("profiles")
+      .select("is_active")
+      .eq("id", rawEntry.agent_id)
+      .single();
+    if (agentProf?.is_active === false) {
+      return { success: false, error: "هذا الموظف موقوف حسابه ولا يمكن إرسال إيميل قبض له." };
+    }
+
     if (rawEntry.email_sent_at && !forceResend) {
       return { success: false, error: "تم إرسال الإيميل لهذا الموظف مسبقاً." };
     }
@@ -813,6 +823,12 @@ export async function sendPayrollEmailsAll(runId: string) {
 
     if (!run) return { success: false, error: "دورة الرواتب غير موجودة." };
 
+    const { data: activeProfiles } = await supabaseAdmin
+      .from("profiles")
+      .select("id")
+      .eq("is_active", true);
+    const activeIds = new Set<string>((activeProfiles || []).map((p: any) => p.id));
+
     const cc = settings?.cc_email || "Markelgendy4@gmail.com";
     let sent = 0;
     let failed = 0;
@@ -820,7 +836,7 @@ export async function sendPayrollEmailsAll(runId: string) {
 
     for (const raw of rawEntries || []) {
       const entry = normalizeEntry(raw);
-      if (!entry.agent_email || Math.floor(entry.net_salary) <= 0) {
+      if (!activeIds.has(entry.agent_id) || !entry.agent_email || Math.floor(entry.net_salary) <= 0) {
         skipped++;
         continue;
       }

@@ -256,12 +256,15 @@ export async function addManualDeduction(input: {
 
     const { data: agent } = await supabaseAdmin
       .from("profiles")
-      .select("id, role, full_name")
+      .select("id, role, full_name, is_active")
       .eq("id", input.agentId)
       .single();
 
     if (!agent || (agent.role !== "agent" && agent.role !== "senioragent")) {
       return { success: false, error: "الموظف المحدد غير صالح." };
+    }
+    if (agent.is_active === false) {
+      return { success: false, error: "لا يمكن إضافة خصم لموظف موقوف حسابه." };
     }
 
     const { error } = await supabaseAdmin.from("manual_deductions").insert({

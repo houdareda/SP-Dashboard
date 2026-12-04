@@ -195,6 +195,29 @@ export async function submitCplDailyExpenses(input: DailyExpensesInput, password
       return { success: false, error: "كلمة المرور غير صحيحة. يرجى المحاولة مرة أخرى." };
     }
 
+    // Verify all transfer recipients are active
+    if (transfers && transfers.length > 0) {
+      const recIds = Array.from(new Set(transfers.map((t) => t.toAgentId).filter(Boolean)));
+      if (recIds.length > 0) {
+        const { data: recs } = await supabaseAdmin
+          .from("profiles")
+          .select("id, full_name, is_active")
+          .in("id", recIds);
+        const recMap = new Map<string, any>((recs || []).map((r: any) => [r.id, r]));
+        for (const id of recIds) {
+          const rec = recMap.get(id);
+          if (!rec || rec.is_active === false) {
+            return {
+              success: false,
+              error: rec
+                ? `لا يمكن تحويل عهدة للموظف (${rec.full_name}) لأن حسابه موقوف حالياً.`
+                : "أحد الموظفين المحددين للتحويل غير موجود.",
+            };
+          }
+        }
+      }
+    }
+
     // Insert main CPL expense record
     const { data: insertedExpense, error: expenseInsertError } = await supabaseAdmin
       .from("cpl_daily_expenses")
