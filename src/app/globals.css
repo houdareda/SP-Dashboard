@@ -119,7 +119,7 @@
   --color-brand-error: var(--color-error);
   --color-brand-success: var(--color-success);
 
-  --font-cairo: var(--font-cairo);
+  --font-cairo: var(--font-cairo-arabic), var(--font-cairo-latin);
   --font-inter: var(--font-inter);
 
   --animate-slide-in-left: slide-in-left 0.4s cubic-bezier(0.16, 1, 0.3, 1) forwards;

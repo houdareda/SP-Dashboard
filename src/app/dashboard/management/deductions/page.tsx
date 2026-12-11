@@ -39,6 +39,7 @@ export default async function DeductionsPage() {
       cycles={res.cycles}
       initialCycle={res.selectedCycle}
       initialCycleEnd={res.cycleEnd}
+      initialIsCycleLocked={res.isCycleLocked}
       initialAgents={res.agents}
     />
   );

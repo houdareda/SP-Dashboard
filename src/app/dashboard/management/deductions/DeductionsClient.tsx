@@ -18,6 +18,7 @@ import {
   MailX,
   AlertCircle,
   CheckCircle2,
+  Lock,
 } from "lucide-react";
 import {
   getDeductionsOverview,
@@ -26,12 +27,14 @@ import {
   addManualDeduction,
   type AgentDeductionSummary,
 } from "@/app/actions/penalties";
+import { getCairoNow, getCycleEnd, getCycleStart } from "@/lib/penaltyUtils";
 
 interface Props {
   isAdmin: boolean;
   cycles: string[];
   initialCycle: string;
   initialCycleEnd: string;
+  initialIsCycleLocked: boolean;
   initialAgents: AgentDeductionSummary[];
 }
 
@@ -44,9 +47,17 @@ const fmtDateTime = (iso: string | null) =>
     ? new Date(iso).toLocaleString("en-GB", { timeZone: "Africa/Cairo", dateStyle: "short", timeStyle: "short" })
     : "-";
 
-export default function DeductionsClient({ isAdmin, cycles, initialCycle, initialCycleEnd, initialAgents }: Props) {
+export default function DeductionsClient({
+  isAdmin,
+  cycles,
+  initialCycle,
+  initialCycleEnd,
+  initialIsCycleLocked,
+  initialAgents,
+}: Props) {
   const [cycle, setCycle] = useState(initialCycle);
   const [cycleEnd, setCycleEnd] = useState(initialCycleEnd);
+  const [isCycleLocked, setIsCycleLocked] = useState(initialIsCycleLocked);
   const [agents, setAgents] = useState(initialAgents);
   const [isPending, startTransition] = useTransition();
 
@@ -78,11 +89,30 @@ export default function DeductionsClient({ isAdmin, cycles, initialCycle, initia
         setAgents(res.agents);
         setCycle(res.selectedCycle);
         setCycleEnd(res.cycleEnd);
+        setIsCycleLocked(res.isCycleLocked);
       } else {
         flash("error", res.error);
       }
     });
   };
+
+  const getDefaultDateForCycle = (cStart: string, cEnd: string) => {
+    const today = getCairoNow().dateStr;
+    if (today >= cStart && today <= cEnd) return today;
+    return cEnd;
+  };
+
+  const openAddModal = () => {
+    setAddDate(getDefaultDateForCycle(cycle, cycleEnd));
+    setShowAdd(true);
+  };
+
+  const effectiveAddDate = addDate || getDefaultDateForCycle(cycle, cycleEnd);
+  const targetCycleStart = /^\d{4}-\d{2}-\d{2}$/.test(effectiveAddDate)
+    ? getCycleStart(effectiveAddDate)
+    : cycle;
+  const targetCycleEnd = getCycleEnd(targetCycleStart);
+  const isDifferentCycle = targetCycleStart !== cycle;
 
   const filtered = useMemo(() => {
     const q = search.trim().toLowerCase();
@@ -134,7 +164,7 @@ export default function DeductionsClient({ isAdmin, cycles, initialCycle, initia
         agentId: addAgentId,
         amount: parseFloat(addAmount),
         reason: addReason,
-        deductionDate: addDate || undefined,
+        deductionDate: effectiveAddDate,
       });
       if (res.success) {
         flash("success", "تمت إضافة الخصم بنجاح.");
@@ -230,7 +260,7 @@ export default function DeductionsClient({ isAdmin, cycles, initialCycle, initia
           </button>
           {isAdmin && (
             <button
-              onClick={() => setShowAdd(true)}
+              onClick={openAddModal}
               className="flex items-center gap-2 px-4 py-2.5 rounded-xl bg-brand-accent text-white text-xs font-bold hover:opacity-90 transition-all cursor-pointer"
             >
               <Plus size={15} />
@@ -271,6 +301,12 @@ export default function DeductionsClient({ isAdmin, cycles, initialCycle, initia
         <span className="text-xs text-brand-dim dir-ltr">
           {cycle} → {cycleEnd}
         </span>
+        {isCycleLocked && (
+          <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-amber-500/10 border border-amber-500/30 text-amber-300 text-[11px] font-bold">
+            <Lock size={12} />
+            دورة رواتب مغلقة ومعتمدة
+          </span>
+        )}
         {isPending && <Loader2 size={16} className="animate-spin text-brand-accent" />}
       </div>
 
@@ -443,7 +479,7 @@ export default function DeductionsClient({ isAdmin, cycles, initialCycle, initia
                                 <td className="py-2.5 text-brand-dim">{fmtDateTime(p.created_at)}</td>
                                 {isAdmin && (
                                   <td className="py-2.5 text-left">
-                                    {p.status === "active" && (
+                                    {p.status === "active" && !isCycleLocked && (
                                       <button
                                         onClick={() => {
                                           setCancelTarget({
@@ -511,7 +547,7 @@ export default function DeductionsClient({ isAdmin, cycles, initialCycle, initia
                                 </td>
                                 {isAdmin && (
                                   <td className="py-2.5 text-left">
-                                    {m.status === "active" && (
+                                    {m.status === "active" && !isCycleLocked && (
                                       <button
                                         onClick={() => {
                                           setCancelTarget({
@@ -631,13 +667,26 @@ export default function DeductionsClient({ isAdmin, cycles, initialCycle, initia
             </div>
 
             <div className="space-y-1.5">
-              <label className="block text-[13px] text-brand-dim">تاريخ الخصم (اختياري، الافتراضي اليوم)</label>
+              <label className="block text-[13px] text-brand-dim">تاريخ الخصم</label>
               <input
                 type="date"
                 value={addDate}
                 onChange={(e) => setAddDate(e.target.value)}
                 className={`${inputClass} dir-ltr text-left`}
               />
+              <div
+                className={`text-[11px] px-3 py-2 rounded-xl border ${
+                  isDifferentCycle
+                    ? "bg-amber-500/10 border-amber-500/30 text-amber-300"
+                    : "bg-emerald-500/10 border-emerald-500/20 text-emerald-300"
+                }`}
+              >
+                سيسمّع تلقائياً في دورة الرواتب:{" "}
+                <span className="font-mono dir-ltr inline-block font-bold">
+                  {targetCycleStart} → {targetCycleEnd}
+                </span>
+                {isDifferentCycle && " (مختلفة عن الدورة المعروضة حالياً)"}
+              </div>
             </div>
 
             <div className="flex gap-3 justify-end">

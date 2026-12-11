@@ -10,11 +10,19 @@ import {
   calculatePayrollTotals,
   formatRunLabel,
   round1,
-  type PayrollDeductionItem,
   type PayrollEntryRecord,
   type PayrollRunRecord,
   type PayrollSystemEntry,
 } from "@/lib/payrollUtils";
+import {
+  buildLiveDeductionsForAgent,
+  buildLiveDeductionsMap,
+  computeChangedAfterEmail,
+  getAuthEmailsMap,
+  normalizePayrollEntry,
+  runBatchedPayrollUpdates,
+  syncPayrollRunWithLiveDeductions,
+} from "@/lib/payrollSync";
 
 const PAYROLL_PATH = "/dashboard/admin/payroll";
 
@@ -35,108 +43,58 @@ async function requireAdmin() {
   return { id: user.id };
 }
 
-/** Fetches all auth users' emails keyed by user id (handles up to 1000 users). */
-async function getAuthEmailsMap(): Promise<Map<string, string>> {
-  const map = new Map<string, string>();
-  const { data } = await supabaseAdmin.auth.admin.listUsers({ page: 1, perPage: 1000 });
-  for (const u of data?.users || []) {
-    if (u.id && u.email) {
-      map.set(u.id, u.email.replace(/\s+/g, "").trim());
-    }
-  }
-  return map;
-}
-
-/** Builds the per-agent deductions snapshot for a cycle (active late penalties + active manual deductions). */
-async function buildDeductionsMap(
-  cycleStart: string,
-  cycleEnd: string
-): Promise<Map<string, PayrollDeductionItem[]>> {
-  const [penaltiesRes, manualRes] = await Promise.all([
-    supabaseAdmin
-      .from("late_expense_penalties")
-      .select("agent_id, expense_date, penalty_number, amount, status")
-      .eq("cycle_start", cycleStart)
-      .eq("status", "active")
-      .order("penalty_number", { ascending: true }),
-    supabaseAdmin
-      .from("manual_deductions")
-      .select("agent_id, deduction_date, reason, amount, status")
-      .gte("deduction_date", cycleStart)
-      .lte("deduction_date", cycleEnd)
-      .eq("status", "active")
-      .order("deduction_date", { ascending: true }),
-  ]);
-
-  if (penaltiesRes.error) throw new Error(penaltiesRes.error.message);
-  if (manualRes.error) throw new Error(manualRes.error.message);
-
-  const map = new Map<string, PayrollDeductionItem[]>();
-  const push = (agentId: string, item: PayrollDeductionItem) => {
-    const arr = map.get(agentId) || [];
-    arr.push(item);
-    map.set(agentId, arr);
-  };
-
-  for (const p of penaltiesRes.data || []) {
-    push(p.agent_id, {
-      kind: "auto",
-      label: `تأخير #${p.penalty_number} (${p.expense_date})`,
-      amount: Number(p.amount) || 0,
-      date: p.expense_date,
-      penalty_number: p.penalty_number,
-    });
-  }
-
-  for (const m of manualRes.data || []) {
-    push(m.agent_id, {
-      kind: "manual",
-      label: m.reason,
-      amount: Number(m.amount) || 0,
-      date: m.deduction_date,
-    });
-  }
-
-  return map;
-}
-
-function normalizeEntry(row: any): PayrollEntryRecord {
-  const systems: PayrollSystemEntry[] = Array.isArray(row.systems_data)
-    ? row.systems_data.map((s: any) => ({
-        system: Number(s.system),
-        leads: round1(Number(s.leads) || 0),
-        comm_monthly: round1(Number(s.comm_monthly) || 0),
-        comm_last_month: round1(Number(s.comm_last_month) || 0),
-      }))
-    : [];
-
+function mapRunRecord(r: any): PayrollRunRecord {
   return {
-    id: row.id,
-    run_id: row.run_id,
-    agent_id: row.agent_id,
-    agent_code: row.agent_code || null,
-    agent_name: row.agent_name,
-    agent_email: row.agent_email || null,
-    department: row.department || "Marketing",
-    job_title: row.job_title || "Agent",
-    basic: round1(Number(row.basic) || 0),
-    bonus: round1(Number(row.bonus) || 0),
-    expenses: round1(Number(row.expenses) || 0),
-    team_management: round1(Number(row.team_management) || 0),
-    training: round1(Number(row.training) || 0),
-    social_insurance: round1(Number(row.social_insurance) || 0),
-    medical_allowance: round1(Number(row.medical_allowance) || 0),
-    systems_data: systems,
-    deductions_snapshot: Array.isArray(row.deductions_snapshot) ? row.deductions_snapshot : [],
-    gross_earnings: round1(Number(row.gross_earnings) || 0),
-    total_deductions: round1(Number(row.total_deductions) || 0),
-    net_salary: round1(Number(row.net_salary) || 0),
-    email_sent_at: row.email_sent_at || null,
-    email_error: row.email_error || null,
+    id: r.id,
+    cycle_start: r.cycle_start,
+    cycle_end: r.cycle_end,
+    label: r.label,
+    created_at: r.created_at,
+    locked_at: r.locked_at || null,
+    locked_by: r.locked_by || null,
   };
 }
 
-/** Admin only: fetch settings, runs list, and entries for the chosen cycle. */
+/** Loads active status map for a list of agent IDs. */
+async function getActiveStatusMap(agentIds: string[]): Promise<Map<string, boolean>> {
+  const map = new Map<string, boolean>();
+  if (agentIds.length === 0) return map;
+  const { data } = await supabaseAdmin
+    .from("profiles")
+    .select("id, is_active")
+    .in("id", agentIds);
+  for (const p of data || []) {
+    map.set(p.id, p.is_active !== false);
+  }
+  return map;
+}
+
+/** Marks email_sent_at and tries to also store sent_net_salary / sent_deductions_total gracefully. */
+async function markEmailSent(entryId: string, netSalary: number, totalDeductions: number) {
+  const sentAt = new Date().toISOString();
+  const { error } = await supabaseAdmin
+    .from("payroll_entries")
+    .update({
+      email_sent_at: sentAt,
+      email_error: null,
+      sent_net_salary: round1(netSalary),
+      sent_deductions_total: round1(totalDeductions),
+    })
+    .eq("id", entryId);
+
+  if (error && /column|schema cache/i.test(error.message)) {
+    // Graceful fallback if the optional SQL migration hasn't been run yet
+    await supabaseAdmin
+      .from("payroll_entries")
+      .update({ email_sent_at: sentAt, email_error: null })
+      .eq("id", entryId);
+  }
+}
+
+/**
+ * Admin only: fetch settings, runs list, and entries for the chosen cycle.
+ * Automatically syncs live deductions for any unlocked run so the page is NEVER stale.
+ */
 export async function getPayrollOverview(cycleStart?: string) {
   try {
     const admin = await requireAdmin();
@@ -150,13 +108,7 @@ export async function getPayrollOverview(cycleStart?: string) {
     if (settingsRes.error) throw new Error(settingsRes.error.message);
     if (runsRes.error) throw new Error(runsRes.error.message);
 
-    const runs: PayrollRunRecord[] = (runsRes.data || []).map((r: any) => ({
-      id: r.id,
-      cycle_start: r.cycle_start,
-      cycle_end: r.cycle_end,
-      label: r.label,
-      created_at: r.created_at,
-    }));
+    const runs: PayrollRunRecord[] = (runsRes.data || []).map(mapRunRecord);
 
     const recentCycles = getAvailableCycles();
     const allCycleStarts = Array.from(
@@ -177,7 +129,27 @@ export async function getPayrollOverview(cycleStart?: string) {
         .order("agent_name", { ascending: true });
 
       if (entriesErr) throw new Error(entriesErr.message);
-      entries = (rawEntries || []).map(normalizeEntry);
+
+      const { rows: syncedRows, latestChangeByAgent } = await syncPayrollRunWithLiveDeductions(
+        run,
+        rawEntries || [],
+        { syncEmployees: true }
+      );
+
+      const activeMap = await getActiveStatusMap(syncedRows.map((r) => r.agent_id));
+      entries = syncedRows
+        .filter((row) => activeMap.get(row.agent_id) === true)
+        .map((row) =>
+          normalizePayrollEntry(row, {
+            is_active: true,
+            deductions_changed_after_email: computeChangedAfterEmail(
+              row,
+              latestChangeByAgent.get(row.agent_id),
+              Number(row.net_salary) || 0,
+              Number(row.total_deductions) || 0
+            ),
+          })
+        );
     }
 
     return {
@@ -195,6 +167,103 @@ export async function getPayrollOverview(cycleStart?: string) {
   } catch (err: any) {
     console.error("getPayrollOverview error:", err);
     return { success: false as const, error: err.message || "حدث خطأ غير متوقع." };
+  }
+}
+
+/**
+ * Admin only: lightweight live-deductions refresh for an already-open Payroll page.
+ * Syncs live deductions without overwriting unsaved inline edits on the client.
+ */
+export async function getLivePayrollDeductions(runId: string) {
+  try {
+    const admin = await requireAdmin();
+    if (!admin) return { success: false as const, error: "غير مصرح لك بإجراء هذه العملية." };
+
+    const { data: runRow, error: runErr } = await supabaseAdmin
+      .from("payroll_runs")
+      .select("*")
+      .eq("id", runId)
+      .maybeSingle();
+
+    if (runErr || !runRow) {
+      return { success: false as const, error: "دورة الرواتب غير موجودة." };
+    }
+
+    const run = mapRunRecord(runRow);
+    if (run.locked_at) {
+      return {
+        success: true as const,
+        locked: true,
+        run,
+        updates: [] as {
+          id: string;
+          deductions_snapshot: PayrollEntryRecord["deductions_snapshot"];
+          gross_earnings: number;
+          total_deductions: number;
+          net_salary: number;
+          deductions_changed_after_email: boolean;
+        }[],
+        addedEntries: [] as PayrollEntryRecord[],
+      };
+    }
+
+    const { data: rawEntries, error: entriesErr } = await supabaseAdmin
+      .from("payroll_entries")
+      .select("*")
+      .eq("run_id", run.id)
+      .order("agent_name", { ascending: true });
+
+    if (entriesErr) throw new Error(entriesErr.message);
+
+    const { rows: syncedRows, addedIds, latestChangeByAgent } =
+      await syncPayrollRunWithLiveDeductions(run, rawEntries || [], { syncEmployees: true });
+
+    const activeMap = await getActiveStatusMap(syncedRows.map((r) => r.agent_id));
+    const activeRows = syncedRows.filter((r) => activeMap.get(r.agent_id) === true);
+    const activeEntryIds = activeRows.map((r) => r.id as string);
+    const addedSet = new Set(addedIds);
+
+    const updates = activeRows
+      .filter((r) => !addedSet.has(r.id))
+      .map((row) => ({
+        id: row.id as string,
+        deductions_snapshot: Array.isArray(row.deductions_snapshot) ? row.deductions_snapshot : [],
+        gross_earnings: round1(Number(row.gross_earnings) || 0),
+        total_deductions: round1(Number(row.total_deductions) || 0),
+        net_salary: round1(Number(row.net_salary) || 0),
+        deductions_changed_after_email: computeChangedAfterEmail(
+          row,
+          latestChangeByAgent.get(row.agent_id),
+          Number(row.net_salary) || 0,
+          Number(row.total_deductions) || 0
+        ),
+      }));
+
+    const addedEntries = activeRows
+      .filter((r) => addedSet.has(r.id))
+      .map((row) =>
+        normalizePayrollEntry(row, {
+          is_active: true,
+          deductions_changed_after_email: computeChangedAfterEmail(
+            row,
+            latestChangeByAgent.get(row.agent_id),
+            Number(row.net_salary) || 0,
+            Number(row.total_deductions) || 0
+          ),
+        })
+      );
+
+    return {
+      success: true as const,
+      locked: false,
+      run,
+      activeEntryIds,
+      updates,
+      addedEntries,
+    };
+  } catch (err: any) {
+    console.error("getLivePayrollDeductions error:", err);
+    return { success: false as const, error: err.message || "فشل تحديث الخصومات." };
   }
 }
 
@@ -221,7 +290,8 @@ export async function savePayrollSettings(input: { sheetUrl: string; ccEmail: st
 
 /**
  * Admin only: create a monthly payroll run (if missing) and populate / refresh entries
- * from active employees, recurring defaults, and active deductions for the cycle.
+ * from active employees (+ inactive employees with existing entries or cycle deductions),
+ * recurring defaults, and live active deductions for the cycle.
  */
 export async function preparePayrollRun(cycleStart: string) {
   try {
@@ -242,6 +312,13 @@ export async function preparePayrollRun(cycleStart: string) {
       .eq("cycle_start", cycleStart)
       .maybeSingle();
 
+    if (run?.locked_at) {
+      return {
+        success: false,
+        error: "هذه الدورة مغلقة ومعتمدة (أرشيف). يرجى فتح الدورة أولاً إذا كنت تريد تعديلها.",
+      };
+    }
+
     if (!run) {
       const { data: created, error: createErr } = await supabaseAdmin
         .from("payroll_runs")
@@ -255,17 +332,17 @@ export async function preparePayrollRun(cycleStart: string) {
       run = created;
     }
 
-    // 2. Load active agents, defaults, emails, deductions, and existing entries
-    const [agentsRes, defaultsRes, emailsMap, deductionsMap, existingRes] = await Promise.all([
+    // 2. Load active agents only, defaults, emails, live deductions, and existing entries
+    const [agentsRes, defaultsRes, emailsMap, liveDedRes, existingRes] = await Promise.all([
       supabaseAdmin
         .from("profiles")
-        .select("id, full_name, role")
+        .select("id, full_name, role, is_active")
         .in("role", ["agent", "senioragent"])
         .eq("is_active", true)
         .order("full_name"),
       supabaseAdmin.from("payroll_employee_defaults").select("*"),
       getAuthEmailsMap(),
-      buildDeductionsMap(cycleStart, cycleEnd),
+      buildLiveDeductionsMap(cycleStart, cycleEnd),
       supabaseAdmin.from("payroll_entries").select("*").eq("run_id", run.id),
     ]);
 
@@ -273,17 +350,23 @@ export async function preparePayrollRun(cycleStart: string) {
     if (defaultsRes.error) throw new Error(defaultsRes.error.message);
     if (existingRes.error) throw new Error(existingRes.error.message);
 
-    const defaultsByAgent = new Map<string, any>((defaultsRes.data || []).map((d: any) => [d.agent_id, d]));
-    const existingByAgent = new Map<string, any>((existingRes.data || []).map((e: any) => [e.agent_id, e]));
+    const deductionsMap = liveDedRes.activeByAgent;
+    const defaultsByAgent = new Map<string, any>(
+      (defaultsRes.data || []).map((d: any) => [d.agent_id, d])
+    );
+    const existingByAgent = new Map<string, any>(
+      (existingRes.data || []).map((e: any) => [e.agent_id, e])
+    );
 
     const toInsert: any[] = [];
-    const toUpdate: { id: string; payload: any }[] = [];
+    const toUpdate: { id: string; payload: Record<string, any> }[] = [];
 
     for (const agent of agentsRes.data || []) {
+      const existing = existingByAgent.get(agent.id);
+      const deductions = deductionsMap.get(agent.id) || [];
+
       const def = defaultsByAgent.get(agent.id);
       const email = emailsMap.get(agent.id) || null;
-      const deductions = deductionsMap.get(agent.id) || [];
-      const existing = existingByAgent.get(agent.id);
 
       if (!existing) {
         const basic = Number(def?.basic_salary) || 0;
@@ -351,13 +434,21 @@ export async function preparePayrollRun(cycleStart: string) {
     }
 
     if (toInsert.length > 0) {
-      const { error: insErr } = await supabaseAdmin.from("payroll_entries").insert(toInsert);
+      const { error: insErr } = await supabaseAdmin
+        .from("payroll_entries")
+        .upsert(toInsert, { onConflict: "run_id,agent_id", ignoreDuplicates: true });
       if (insErr) return { success: false, error: `فشل إضافة موظفي الدورة: ${insErr.message}` };
     }
 
-    await Promise.all(
-      toUpdate.map((u) => supabaseAdmin.from("payroll_entries").update(u.payload).eq("id", u.id))
-    );
+    if (toUpdate.length > 0) {
+      const { failedCount, firstError } = await runBatchedPayrollUpdates(toUpdate);
+      if (failedCount > 0) {
+        return {
+          success: false,
+          error: `فشل تحديث بيانات ${failedCount} موظف: ${firstError}`,
+        };
+      }
+    }
 
     revalidatePath(PAYROLL_PATH);
     return {
@@ -374,18 +465,25 @@ export async function preparePayrollRun(cycleStart: string) {
 
 /**
  * Admin only: fetch dynamic S1..SN leads & commissions from the deployed Apps Script Web App
- * and apply them to the entries in `runId`.
+ * and apply them to the entries in `runId`, ALWAYS recalculating with fresh live deductions.
  */
 export async function syncPayrollFromSheet(runId: string) {
   try {
     const admin = await requireAdmin();
     if (!admin) return { success: false, error: "غير مصرح لك بإجراء هذه العملية." };
 
-    const { data: settings } = await supabaseAdmin
-      .from("payroll_settings")
-      .select("sheet_url")
-      .eq("id", "default")
-      .maybeSingle();
+    const [{ data: run }, { data: settings }] = await Promise.all([
+      supabaseAdmin.from("payroll_runs").select("*").eq("id", runId).maybeSingle(),
+      supabaseAdmin.from("payroll_settings").select("sheet_url").eq("id", "default").maybeSingle(),
+    ]);
+
+    if (!run) return { success: false, error: "دورة الرواتب غير موجودة." };
+    if (run.locked_at) {
+      return {
+        success: false,
+        error: "هذه الدورة مغلقة ومعتمدة. افتح الدورة أولاً قبل سحب بيانات الشيت.",
+      };
+    }
 
     const sheetUrl = (settings?.sheet_url || process.env.PAYROLL_SHEET_URL || "").trim();
     if (!sheetUrl) {
@@ -414,12 +512,16 @@ export async function syncPayrollFromSheet(runId: string) {
       return { success: false, error: payload?.error || "صيغة بيانات الشيت غير صحيحة." };
     }
 
-    const { data: entries, error: entriesErr } = await supabaseAdmin
-      .from("payroll_entries")
-      .select("*")
-      .eq("run_id", runId);
+    const [{ data: entries, error: entriesErr }, { activeByAgent: deductionsMap }] =
+      await Promise.all([
+        supabaseAdmin.from("payroll_entries").select("*").eq("run_id", runId),
+        buildLiveDeductionsMap(run.cycle_start, run.cycle_end),
+      ]);
 
     if (entriesErr) return { success: false, error: entriesErr.message };
+
+    const activeMap = await getActiveStatusMap((entries || []).map((e: any) => e.agent_id));
+    const activeEntries = (entries || []).filter((e: any) => activeMap.get(e.agent_id) === true);
 
     // Build lookup indexes (email -> entry, name -> entry, code -> entry if unique)
     const byEmail = new Map<string, any>();
@@ -427,7 +529,7 @@ export async function syncPayrollFromSheet(runId: string) {
     const byCode = new Map<string, any>();
     const dupCodes = new Set<string>();
 
-    for (const e of entries || []) {
+    for (const e of activeEntries) {
       if (e.agent_email) byEmail.set(e.agent_email.replace(/\s+/g, "").trim().toLowerCase(), e);
       if (e.agent_name) byName.set(e.agent_name.trim().toLowerCase(), e);
       if (e.agent_code) {
@@ -439,6 +541,8 @@ export async function syncPayrollFromSheet(runId: string) {
 
     let matchedCount = 0;
     const unmatchedNames: string[] = [];
+    const updates: { id: string; payload: Record<string, any> }[] = [];
+    const now = new Date().toISOString();
 
     for (const row of payload.rows) {
       const emailKey = String(row.email || "").replace(/\s+/g, "").trim().toLowerCase();
@@ -466,6 +570,8 @@ export async function syncPayrollFromSheet(runId: string) {
             .filter((s: PayrollSystemEntry) => Number.isFinite(s.system) && s.system > 0)
         : [];
 
+      const freshDeductions = deductionsMap.get(match.agent_id) || [];
+
       const totals = calculatePayrollTotals({
         basic: Number(match.basic) || 0,
         bonus: Number(match.bonus) || 0,
@@ -475,28 +581,39 @@ export async function syncPayrollFromSheet(runId: string) {
         social_insurance: Number(match.social_insurance) || 0,
         medical_allowance: Number(match.medical_allowance) || 0,
         systems_data: systemsData,
-        deductions_snapshot: Array.isArray(match.deductions_snapshot) ? match.deductions_snapshot : [],
+        deductions_snapshot: freshDeductions,
       });
 
       const nextCode = match.agent_code || (row.agent_code ? String(row.agent_code).trim() : null);
       const nextDept = match.department || row.department || "Marketing";
       const nextTitle = match.job_title || row.job_title || "Agent";
 
-      await supabaseAdmin
-        .from("payroll_entries")
-        .update({
+      updates.push({
+        id: match.id,
+        payload: {
           agent_code: nextCode,
           department: nextDept,
           job_title: nextTitle,
           systems_data: systemsData,
+          deductions_snapshot: freshDeductions,
           gross_earnings: totals.grossEarnings,
           total_deductions: totals.totalDeductions,
           net_salary: totals.netSalary,
-          updated_at: new Date().toISOString(),
-        })
-        .eq("id", match.id);
+          updated_at: now,
+        },
+      });
 
       matchedCount++;
+    }
+
+    if (updates.length > 0) {
+      const { failedCount, firstError } = await runBatchedPayrollUpdates(updates);
+      if (failedCount > 0) {
+        return {
+          success: false,
+          error: `فشل حفظ بيانات الشيت لـ ${failedCount} موظف: ${firstError}`,
+        };
+      }
     }
 
     revalidatePath(PAYROLL_PATH);
@@ -542,6 +659,19 @@ export async function updatePayrollEntry(
 
     if (fetchErr || !existing) return { success: false, error: "سجل الموظف غير موجود." };
 
+    const { data: run } = await supabaseAdmin
+      .from("payroll_runs")
+      .select("*")
+      .eq("id", existing.run_id)
+      .single();
+
+    if (run?.locked_at) {
+      return {
+        success: false,
+        error: "هذه الدورة مغلقة ومعتمدة ولا يمكن تعديلها. افتح الدورة أولاً.",
+      };
+    }
+
     const num = (v: unknown) => {
       const n = Number(v);
       return Number.isFinite(n) && n >= 0 ? round1(n) : 0;
@@ -554,14 +684,22 @@ export async function updatePayrollEntry(
     const training = num(patch.training);
     const socialInsurance = num(patch.social_insurance);
     const medicalAllowance = num(patch.medical_allowance);
-    const rawSystems = patch.systems_data ?? (Array.isArray(existing.systems_data) ? existing.systems_data : []);
+    const rawSystems =
+      patch.systems_data ?? (Array.isArray(existing.systems_data) ? existing.systems_data : []);
     const systemsData: PayrollSystemEntry[] = rawSystems.map((s: any) => ({
       system: Number(s.system) || 1,
       leads: round1(Number(s.leads) || 0),
       comm_monthly: round1(Number(s.comm_monthly) || 0),
       comm_last_month: round1(Number(s.comm_last_month) || 0),
     }));
-    const deductionsSnapshot = Array.isArray(existing.deductions_snapshot) ? existing.deductions_snapshot : [];
+
+    // Always pull live deductions so saving an edit never preserves stale deductions
+    const liveDed = run
+      ? await buildLiveDeductionsForAgent(existing.agent_id, run.cycle_start, run.cycle_end)
+      : {
+          items: Array.isArray(existing.deductions_snapshot) ? existing.deductions_snapshot : [],
+          latestChangeAt: null,
+        };
 
     const totals = calculatePayrollTotals({
       basic,
@@ -572,14 +710,18 @@ export async function updatePayrollEntry(
       social_insurance: socialInsurance,
       medical_allowance: medicalAllowance,
       systems_data: systemsData,
-      deductions_snapshot: deductionsSnapshot,
+      deductions_snapshot: liveDed.items,
     });
 
-    const agentCode = patch.agent_code !== undefined ? patch.agent_code.trim() || null : existing.agent_code;
-    const department = patch.department !== undefined ? patch.department.trim() || "Marketing" : existing.department;
-    const jobTitle = patch.job_title !== undefined ? patch.job_title.trim() || "Agent" : existing.job_title;
+    const agentCode =
+      patch.agent_code !== undefined ? patch.agent_code.trim() || null : existing.agent_code;
+    const department =
+      patch.department !== undefined ? patch.department.trim() || "Marketing" : existing.department;
+    const jobTitle =
+      patch.job_title !== undefined ? patch.job_title.trim() || "Agent" : existing.job_title;
 
-    const { error: updErr } = await supabaseAdmin
+    const now = new Date().toISOString();
+    const { data: updatedRow, error: updErr } = await supabaseAdmin
       .from("payroll_entries")
       .update({
         agent_code: agentCode,
@@ -593,12 +735,15 @@ export async function updatePayrollEntry(
         social_insurance: socialInsurance,
         medical_allowance: medicalAllowance,
         systems_data: systemsData,
+        deductions_snapshot: liveDed.items,
         gross_earnings: totals.grossEarnings,
         total_deductions: totals.totalDeductions,
         net_salary: totals.netSalary,
-        updated_at: new Date().toISOString(),
+        updated_at: now,
       })
-      .eq("id", entryId);
+      .eq("id", entryId)
+      .select("*")
+      .single();
 
     if (updErr) return { success: false, error: `فشل تحديث السجل: ${updErr.message}` };
 
@@ -611,12 +756,24 @@ export async function updatePayrollEntry(
         basic_salary: basic,
         social_insurance: socialInsurance,
         medical_allowance: medicalAllowance,
-        updated_at: new Date().toISOString(),
+        updated_at: now,
       });
     }
 
     revalidatePath(PAYROLL_PATH);
-    return { success: true };
+    return {
+      success: true,
+      entry: updatedRow
+        ? normalizePayrollEntry(updatedRow, {
+            deductions_changed_after_email: computeChangedAfterEmail(
+              updatedRow,
+              liveDed.latestChangeAt,
+              totals.netSalary,
+              totals.totalDeductions
+            ),
+          })
+        : undefined,
+    };
   } catch (err: any) {
     console.error("updatePayrollEntry error:", err);
     return { success: false, error: err.message || "حدث خطأ غير متوقع." };
@@ -624,7 +781,8 @@ export async function updatePayrollEntry(
 }
 
 /**
- * Admin only: bulk-save inline edits for multiple payroll entries in one action.
+ * Admin only: bulk-save inline edits (used by auto-save & manual save) with live deductions.
+ * Returns `updatedEntries` so the client updates its saved baseline without wiping newer keystrokes.
  */
 export async function bulkUpdatePayrollEntries(
   items: {
@@ -641,8 +799,10 @@ export async function bulkUpdatePayrollEntries(
 ) {
   try {
     const admin = await requireAdmin();
-    if (!admin) return { success: false, error: "غير مصرح لك بإجراء هذه العملية." };
-    if (!items || items.length === 0) return { success: true, updatedCount: 0 };
+    if (!admin) return { success: false as const, error: "غير مصرح لك بإجراء هذه العملية." };
+    if (!items || items.length === 0) {
+      return { success: true as const, updatedCount: 0, updatedEntries: [] as PayrollEntryRecord[] };
+    }
 
     const ids = items.map((i) => i.id);
     const { data: existingRows, error: fetchErr } = await supabaseAdmin
@@ -650,9 +810,31 @@ export async function bulkUpdatePayrollEntries(
       .select("*")
       .in("id", ids);
 
-    if (fetchErr) return { success: false, error: fetchErr.message };
+    if (fetchErr) return { success: false as const, error: fetchErr.message };
+    if (!existingRows || existingRows.length === 0) {
+      return { success: true as const, updatedCount: 0, updatedEntries: [] as PayrollEntryRecord[] };
+    }
 
-    const existingMap = new Map<string, any>((existingRows || []).map((r: any) => [r.id, r]));
+    const runId = existingRows[0].run_id;
+    const { data: run } = await supabaseAdmin
+      .from("payroll_runs")
+      .select("*")
+      .eq("id", runId)
+      .single();
+
+    if (run?.locked_at) {
+      return {
+        success: false as const,
+        error: "هذه الدورة مغلقة ومعتمدة ولا يمكن حفظ تعديلات عليها.",
+      };
+    }
+
+    // Fetch fresh live deductions once for the whole batch
+    const liveDedRes = run
+      ? await buildLiveDeductionsMap(run.cycle_start, run.cycle_end)
+      : { activeByAgent: new Map(), latestChangeByAgent: new Map() };
+
+    const existingMap = new Map<string, any>(existingRows.map((r: any) => [r.id, r]));
     const num = (v: unknown) => {
       const n = Number(v);
       return Number.isFinite(n) && n >= 0 ? round1(n) : 0;
@@ -660,7 +842,8 @@ export async function bulkUpdatePayrollEntries(
 
     const now = new Date().toISOString();
     const defaultsBatch: any[] = [];
-    const updates: PromiseLike<any>[] = [];
+    const updates: { id: string; payload: Record<string, any> }[] = [];
+    const updatedEntries: PayrollEntryRecord[] = [];
 
     for (const item of items) {
       const existing = existingMap.get(item.id);
@@ -675,7 +858,9 @@ export async function bulkUpdatePayrollEntries(
       const medicalAllowance = num(item.medical_allowance);
 
       const systemsData = Array.isArray(existing.systems_data) ? existing.systems_data : [];
-      const deductionsSnapshot = Array.isArray(existing.deductions_snapshot)
+      const freshDeductions = run
+        ? liveDedRes.activeByAgent.get(existing.agent_id) || []
+        : Array.isArray(existing.deductions_snapshot)
         ? existing.deductions_snapshot
         : [];
 
@@ -688,26 +873,38 @@ export async function bulkUpdatePayrollEntries(
         social_insurance: socialInsurance,
         medical_allowance: medicalAllowance,
         systems_data: systemsData,
-        deductions_snapshot: deductionsSnapshot,
+        deductions_snapshot: freshDeductions,
       });
 
-      updates.push(
-        supabaseAdmin
-          .from("payroll_entries")
-          .update({
-            basic,
-            bonus,
-            expenses,
-            team_management: teamManagement,
-            training,
-            social_insurance: socialInsurance,
-            medical_allowance: medicalAllowance,
-            gross_earnings: totals.grossEarnings,
-            total_deductions: totals.totalDeductions,
-            net_salary: totals.netSalary,
-            updated_at: now,
-          })
-          .eq("id", item.id)
+      const payload = {
+        basic,
+        bonus,
+        expenses,
+        team_management: teamManagement,
+        training,
+        social_insurance: socialInsurance,
+        medical_allowance: medicalAllowance,
+        deductions_snapshot: freshDeductions,
+        gross_earnings: totals.grossEarnings,
+        total_deductions: totals.totalDeductions,
+        net_salary: totals.netSalary,
+        updated_at: now,
+      };
+
+      updates.push({ id: item.id, payload });
+
+      updatedEntries.push(
+        normalizePayrollEntry(
+          { ...existing, ...payload },
+          {
+            deductions_changed_after_email: computeChangedAfterEmail(
+              existing,
+              liveDedRes.latestChangeByAgent.get(existing.agent_id),
+              totals.netSalary,
+              totals.totalDeductions
+            ),
+          }
+        )
       );
 
       if (saveAsDefaults) {
@@ -724,10 +921,9 @@ export async function bulkUpdatePayrollEntries(
       }
     }
 
-    const results = await Promise.all(updates);
-    const failed = results.find((r) => r.error);
-    if (failed?.error) {
-      return { success: false, error: `فشل حفظ بعض التعديلات: ${failed.error.message}` };
+    const { failedCount, firstError } = await runBatchedPayrollUpdates(updates);
+    if (failedCount > 0) {
+      return { success: false as const, error: `فشل حفظ بعض التعديلات: ${firstError}` };
     }
 
     if (saveAsDefaults && defaultsBatch.length > 0) {
@@ -735,14 +931,99 @@ export async function bulkUpdatePayrollEntries(
     }
 
     revalidatePath(PAYROLL_PATH);
-    return { success: true, updatedCount: updates.length };
+    return { success: true as const, updatedCount: updates.length, updatedEntries };
   } catch (err: any) {
     console.error("bulkUpdatePayrollEntries error:", err);
+    return { success: false as const, error: err.message || "حدث خطأ غير متوقع." };
+  }
+}
+
+/** Admin only: lock/finalize a payroll run so historical numbers stay frozen as an archive. */
+export async function lockPayrollRun(runId: string) {
+  try {
+    const admin = await requireAdmin();
+    if (!admin) return { success: false, error: "غير مصرح لك بإجراء هذه العملية." };
+
+    const { data: run } = await supabaseAdmin
+      .from("payroll_runs")
+      .select("*")
+      .eq("id", runId)
+      .single();
+
+    if (!run) return { success: false, error: "دورة الرواتب غير موجودة." };
+    if (run.locked_at) return { success: true };
+
+    // Final live sync before freezing the archive
+    const { data: rawEntries } = await supabaseAdmin
+      .from("payroll_entries")
+      .select("*")
+      .eq("run_id", run.id);
+
+    await syncPayrollRunWithLiveDeductions(run, rawEntries || [], { syncEmployees: true });
+
+    const { error } = await supabaseAdmin
+      .from("payroll_runs")
+      .update({
+        locked_at: new Date().toISOString(),
+        locked_by: admin.id,
+        updated_at: new Date().toISOString(),
+      })
+      .eq("id", runId);
+
+    if (error) {
+      if (/column|schema cache/i.test(error.message)) {
+        return {
+          success: false,
+          error:
+            "عمود إغلاق الدورة (locked_at) غير موجود بعد في قاعدة البيانات. يرجى تشغيل ملف scratch/payroll_sync_and_lock.sql في Supabase SQL Editor.",
+        };
+      }
+      return { success: false, error: `فشل إغلاق الدورة: ${error.message}` };
+    }
+
+    revalidatePath(PAYROLL_PATH);
+    return { success: true };
+  } catch (err: any) {
+    console.error("lockPayrollRun error:", err);
     return { success: false, error: err.message || "حدث خطأ غير متوقع." };
   }
 }
 
-/** Admin only: send a payslip email to a single agent. */
+/** Admin only: unlock a finalized payroll run to allow edits & live deduction syncing again. */
+export async function unlockPayrollRun(runId: string) {
+  try {
+    const admin = await requireAdmin();
+    if (!admin) return { success: false, error: "غير مصرح لك بإجراء هذه العملية." };
+
+    const { error } = await supabaseAdmin
+      .from("payroll_runs")
+      .update({
+        locked_at: null,
+        locked_by: null,
+        updated_at: new Date().toISOString(),
+      })
+      .eq("id", runId);
+
+    if (error) {
+      if (/column|schema cache/i.test(error.message)) {
+        return {
+          success: false,
+          error:
+            "عمود إغلاق الدورة (locked_at) غير موجود بعد في قاعدة البيانات. يرجى تشغيل ملف scratch/payroll_sync_and_lock.sql في Supabase SQL Editor.",
+        };
+      }
+      return { success: false, error: `فشل فتح الدورة: ${error.message}` };
+    }
+
+    revalidatePath(PAYROLL_PATH);
+    return { success: true };
+  } catch (err: any) {
+    console.error("unlockPayrollRun error:", err);
+    return { success: false, error: err.message || "حدث خطأ غير متوقع." };
+  }
+}
+
+/** Admin only: send a payslip email to a single agent (always syncs live deductions first if unlocked). */
 export async function sendPayrollEmailSingle(entryId: string, forceResend: boolean = false) {
   try {
     const admin = await requireAdmin();
@@ -773,11 +1054,42 @@ export async function sendPayrollEmailSingle(entryId: string, forceResend: boole
 
     const { data: run } = await supabaseAdmin
       .from("payroll_runs")
-      .select("label")
+      .select("*")
       .eq("id", rawEntry.run_id)
       .single();
 
-    const entry = normalizeEntry(rawEntry);
+    // Final safety sync: guarantee the payslip includes the very latest deductions before sending
+    let latestRaw = rawEntry;
+    if (run && !run.locked_at) {
+      const { items: freshDeductions } = await buildLiveDeductionsForAgent(
+        rawEntry.agent_id,
+        run.cycle_start,
+        run.cycle_end
+      );
+      const totals = calculatePayrollTotals({
+        basic: Number(rawEntry.basic) || 0,
+        bonus: Number(rawEntry.bonus) || 0,
+        expenses: Number(rawEntry.expenses) || 0,
+        team_management: Number(rawEntry.team_management) || 0,
+        training: Number(rawEntry.training) || 0,
+        social_insurance: Number(rawEntry.social_insurance) || 0,
+        medical_allowance: Number(rawEntry.medical_allowance) || 0,
+        systems_data: Array.isArray(rawEntry.systems_data) ? rawEntry.systems_data : [],
+        deductions_snapshot: freshDeductions,
+      });
+
+      const patch = {
+        deductions_snapshot: freshDeductions,
+        gross_earnings: totals.grossEarnings,
+        total_deductions: totals.totalDeductions,
+        net_salary: totals.netSalary,
+        updated_at: new Date().toISOString(),
+      };
+      await supabaseAdmin.from("payroll_entries").update(patch).eq("id", entryId);
+      latestRaw = { ...rawEntry, ...patch };
+    }
+
+    const entry = normalizePayrollEntry(latestRaw);
     const html = buildPayslipHtml(entry, run?.label || "");
 
     try {
@@ -787,10 +1099,7 @@ export async function sendPayrollEmailSingle(entryId: string, forceResend: boole
         html,
       });
 
-      await supabaseAdmin
-        .from("payroll_entries")
-        .update({ email_sent_at: new Date().toISOString(), email_error: null })
-        .eq("id", entryId);
+      await markEmailSent(entryId, entry.net_salary, entry.total_deductions);
 
       revalidatePath(PAYROLL_PATH);
       return { success: true };
@@ -805,23 +1114,26 @@ export async function sendPayrollEmailSingle(entryId: string, forceResend: boole
   }
 }
 
-/** Admin only: send payslip emails to all unsent agents in a run whose net_salary > 0. */
+/**
+ * Admin only: send payslip emails to all unsent agents in a run whose net_salary > 0.
+ * Always syncs live deductions across the run right before sending (when unlocked).
+ */
 export async function sendPayrollEmailsAll(runId: string) {
   try {
     const admin = await requireAdmin();
     if (!admin) return { success: false, error: "غير مصرح لك بإجراء هذه العملية." };
 
     const [{ data: run }, { data: rawEntries }, { data: settings }] = await Promise.all([
-      supabaseAdmin.from("payroll_runs").select("label").eq("id", runId).single(),
-      supabaseAdmin
-        .from("payroll_entries")
-        .select("*")
-        .eq("run_id", runId)
-        .is("email_sent_at", null),
+      supabaseAdmin.from("payroll_runs").select("*").eq("id", runId).single(),
+      supabaseAdmin.from("payroll_entries").select("*").eq("run_id", runId),
       supabaseAdmin.from("payroll_settings").select("cc_email").eq("id", "default").maybeSingle(),
     ]);
 
     if (!run) return { success: false, error: "دورة الرواتب غير موجودة." };
+
+    // Final safety sync across the run before bulk emailing
+    const { rows: syncedAll } = await syncPayrollRunWithLiveDeductions(run, rawEntries || []);
+    const syncedUnsent = syncedAll.filter((r) => !r.email_sent_at);
 
     const { data: activeProfiles } = await supabaseAdmin
       .from("profiles")
@@ -834,8 +1146,9 @@ export async function sendPayrollEmailsAll(runId: string) {
     let failed = 0;
     let skipped = 0;
 
-    for (const raw of rawEntries || []) {
-      const entry = normalizeEntry(raw);
+    for (const raw of syncedUnsent) {
+      if (raw.email_sent_at) continue;
+      const entry = normalizePayrollEntry(raw);
       if (!activeIds.has(entry.agent_id) || !entry.agent_email || Math.floor(entry.net_salary) <= 0) {
         skipped++;
         continue;
@@ -844,10 +1157,7 @@ export async function sendPayrollEmailsAll(runId: string) {
       try {
         const html = buildPayslipHtml(entry, run.label);
         await sendPayrollReceiptEmail({ to: entry.agent_email, cc, html });
-        await supabaseAdmin
-          .from("payroll_entries")
-          .update({ email_sent_at: new Date().toISOString(), email_error: null })
-          .eq("id", entry.id);
+        await markEmailSent(entry.id, entry.net_salary, entry.total_deductions);
         sent++;
       } catch (mailErr: any) {
         failed++;

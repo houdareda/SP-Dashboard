@@ -25,6 +25,7 @@ export interface PayrollEntryRecord {
   agent_code: string | null;
   agent_name: string;
   agent_email: string | null;
+  is_active?: boolean;
   department: string;
   job_title: string;
   basic: number;
@@ -41,6 +42,9 @@ export interface PayrollEntryRecord {
   net_salary: number;
   email_sent_at: string | null;
   email_error: string | null;
+  sent_net_salary?: number | null;
+  sent_deductions_total?: number | null;
+  deductions_changed_after_email?: boolean;
 }
 
 export interface PayrollRunRecord {
@@ -49,6 +53,8 @@ export interface PayrollRunRecord {
   cycle_end: string;
   label: string;
   created_at: string;
+  locked_at?: string | null;
+  locked_by?: string | null;
 }
 
 /**

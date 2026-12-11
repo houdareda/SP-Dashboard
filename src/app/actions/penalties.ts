@@ -3,7 +3,10 @@
 import { revalidatePath } from "next/cache";
 import { createClient } from "@/lib/supabaseServer";
 import { supabaseAdmin } from "@/lib/supabaseAdmin";
-import { getAvailableCycles, getCairoNow, getCycleEnd } from "@/lib/penaltyUtils";
+import { getAvailableCycles, getCairoNow, getCycleEnd, getCycleStart } from "@/lib/penaltyUtils";
+import { getCycleLockInfo, syncAgentDeductionsToPayroll } from "@/lib/payrollSync";
+
+const PAYROLL_PATH = "/dashboard/admin/payroll";
 
 export interface PenaltyRecord {
   id: string;
@@ -79,7 +82,7 @@ export async function getDeductionsOverview(cycleStart?: string) {
     const selectedCycle = cycleStart && cycles.includes(cycleStart) ? cycleStart : cycles[0];
     const cycleEnd = getCycleEnd(selectedCycle);
 
-    const [profilesRes, penaltiesRes, manualRes] = await Promise.all([
+    const [profilesRes, penaltiesRes, manualRes, lockInfo] = await Promise.all([
       supabaseAdmin
         .from("profiles")
         .select("id, full_name, role, is_active")
@@ -96,6 +99,7 @@ export async function getDeductionsOverview(cycleStart?: string) {
         .gte("deduction_date", selectedCycle)
         .lte("deduction_date", cycleEnd)
         .order("deduction_date", { ascending: true }),
+      getCycleLockInfo(selectedCycle),
     ]);
 
     if (penaltiesRes.error) throw new Error(penaltiesRes.error.message);
@@ -183,6 +187,7 @@ export async function getDeductionsOverview(cycleStart?: string) {
       cycles,
       selectedCycle,
       cycleEnd,
+      isCycleLocked: lockInfo.locked,
       agents: visibleAgents,
     };
   } catch (err: any) {
@@ -207,6 +212,25 @@ export async function cancelPenalty(penaltyId: string, reason: string) {
     if (!penaltyId) return { success: false, error: "بيانات الخصم غير صحيحة." };
     if (!cleanReason) return { success: false, error: "يرجى كتابة سبب إلغاء الخصم." };
 
+    const { data: existing, error: fetchErr } = await supabaseAdmin
+      .from("late_expense_penalties")
+      .select("id, agent_id, cycle_start, status")
+      .eq("id", penaltyId)
+      .maybeSingle();
+
+    if (fetchErr) return { success: false, error: `فشل قراءة الخصم: ${fetchErr.message}` };
+    if (!existing || existing.status !== "active") {
+      return { success: false, error: "الخصم غير موجود أو تم إلغاؤه مسبقاً." };
+    }
+
+    const lockInfo = await getCycleLockInfo(existing.cycle_start);
+    if (lockInfo.locked) {
+      return {
+        success: false,
+        error: `دورة الرواتب (${existing.cycle_start} → ${getCycleEnd(existing.cycle_start)}) مغلقة ومعتمدة. افتح الدورة من صفحة الرواتب أولاً لإلغاء هذا الخصم.`,
+      };
+    }
+
     const { data, error } = await supabaseAdmin
       .from("late_expense_penalties")
       .update({
@@ -222,7 +246,10 @@ export async function cancelPenalty(penaltyId: string, reason: string) {
     if (error) return { success: false, error: `فشل إلغاء الخصم: ${error.message}` };
     if (!data || data.length === 0) return { success: false, error: "الخصم غير موجود أو تم إلغاؤه مسبقاً." };
 
+    await syncAgentDeductionsToPayroll(existing.agent_id, existing.cycle_start);
+
     revalidatePath("/dashboard/management/deductions");
+    revalidatePath(PAYROLL_PATH);
     return { success: true };
   } catch (err: any) {
     console.error("cancelPenalty error:", err);
@@ -267,6 +294,15 @@ export async function addManualDeduction(input: {
       return { success: false, error: "لا يمكن إضافة خصم لموظف موقوف حسابه." };
     }
 
+    const cycleStart = getCycleStart(deductionDate);
+    const lockInfo = await getCycleLockInfo(cycleStart);
+    if (lockInfo.locked) {
+      return {
+        success: false,
+        error: `دورة الرواتب (${cycleStart} → ${getCycleEnd(cycleStart)}) مغلقة ومعتمدة. اختر تاريخاً في دورة مفتوحة أو افتح الدورة من صفحة الرواتب أولاً.`,
+      };
+    }
+
     const { error } = await supabaseAdmin.from("manual_deductions").insert({
       agent_id: input.agentId,
       agent_name: agent.full_name,
@@ -278,7 +314,10 @@ export async function addManualDeduction(input: {
 
     if (error) return { success: false, error: `فشل إضافة الخصم: ${error.message}` };
 
+    await syncAgentDeductionsToPayroll(input.agentId, cycleStart);
+
     revalidatePath("/dashboard/management/deductions");
+    revalidatePath(PAYROLL_PATH);
     return { success: true };
   } catch (err: any) {
     console.error("addManualDeduction error:", err);
@@ -296,6 +335,26 @@ export async function cancelManualDeduction(deductionId: string, reason: string)
     if (!deductionId) return { success: false, error: "بيانات الخصم غير صحيحة." };
     if (!cleanReason) return { success: false, error: "يرجى كتابة سبب إلغاء الخصم." };
 
+    const { data: existing, error: fetchErr } = await supabaseAdmin
+      .from("manual_deductions")
+      .select("id, agent_id, deduction_date, status")
+      .eq("id", deductionId)
+      .maybeSingle();
+
+    if (fetchErr) return { success: false, error: `فشل قراءة الخصم: ${fetchErr.message}` };
+    if (!existing || existing.status !== "active") {
+      return { success: false, error: "الخصم غير موجود أو تم إلغاؤه مسبقاً." };
+    }
+
+    const cycleStart = getCycleStart(existing.deduction_date);
+    const lockInfo = await getCycleLockInfo(cycleStart);
+    if (lockInfo.locked) {
+      return {
+        success: false,
+        error: `دورة الرواتب (${cycleStart} → ${getCycleEnd(cycleStart)}) مغلقة ومعتمدة. افتح الدورة من صفحة الرواتب أولاً لإلغاء هذا الخصم.`,
+      };
+    }
+
     const { data, error } = await supabaseAdmin
       .from("manual_deductions")
       .update({
@@ -311,7 +370,10 @@ export async function cancelManualDeduction(deductionId: string, reason: string)
     if (error) return { success: false, error: `فشل إلغاء الخصم: ${error.message}` };
     if (!data || data.length === 0) return { success: false, error: "الخصم غير موجود أو تم إلغاؤه مسبقاً." };
 
+    await syncAgentDeductionsToPayroll(existing.agent_id, cycleStart);
+
     revalidatePath("/dashboard/management/deductions");
+    revalidatePath(PAYROLL_PATH);
     return { success: true };
   } catch (err: any) {
     console.error("cancelManualDeduction error:", err);

@@ -1,5 +1,6 @@
-import { supabaseAdmin } from "@/lib/supabaseAdmin";
+import { supabaseAdmin, fetchAllRows } from "@/lib/supabaseAdmin";
 import { sendLateExpenseEmail } from "@/lib/email";
+import { syncAgentsDeductionsToPayroll } from "@/lib/payrollSync";
 import {
   PENALTY_START_DATE,
   PENALTY_DEADLINE_HOUR,
@@ -52,23 +53,20 @@ export async function runLateExpenseCheck(now: Date = new Date()): Promise<LateC
   const [
     { data: reports, error: reportsError },
     { data: pendingReqs, error: pendingError },
-    { data: recentActivity, error: recentError },
+    recentActivity,
   ] = await Promise.all([
     supabaseAdmin.from("daily_expenses").select("agent_id").eq("expense_date", targetDate),
     supabaseAdmin
       .from("edit_expense_requests")
       .select("agent_id, requested_changes")
       .eq("status", "pending"),
-    supabaseAdmin
-      .from("daily_expenses")
-      .select("agent_id")
-      .gte("expense_date", thirtyDaysAgo)
-      .lte("expense_date", targetDate),
+    fetchAllRows<{ agent_id: string }>("daily_expenses", "agent_id", (q) =>
+      q.gte("expense_date", thirtyDaysAgo).lte("expense_date", targetDate)
+    ),
   ]);
 
   if (reportsError) throw new Error(`Failed to load expenses: ${reportsError.message}`);
   if (pendingError) throw new Error(`Failed to load pending requests: ${pendingError.message}`);
-  if (recentError) throw new Error(`Failed to load recent activity: ${recentError.message}`);
 
   const recentlyActive = new Set<string>((recentActivity || []).map((r: any) => r.agent_id));
   const covered = new Set<string>((reports || []).map((r: any) => r.agent_id));
@@ -84,6 +82,7 @@ export async function runLateExpenseCheck(now: Date = new Date()): Promise<LateC
 
   // 3. Create penalty rows (idempotent)
   let newPenalties = 0;
+  const penalizedAgentIds: string[] = [];
   for (const agent of lateAgents) {
     const { count, error: countError } = await supabaseAdmin
       .from("late_expense_penalties")
@@ -114,6 +113,12 @@ export async function runLateExpenseCheck(now: Date = new Date()): Promise<LateC
       continue;
     }
     newPenalties++;
+    penalizedAgentIds.push(agent.id);
+  }
+
+  // Immediately push new penalties into payroll_entries if an unlocked payroll run exists for this cycle
+  if (penalizedAgentIds.length > 0) {
+    await syncAgentsDeductionsToPayroll(penalizedAgentIds, cycleStart);
   }
 
   // 4. Send (or retry) the one email per agent for the target day

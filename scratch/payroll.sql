@@ -34,6 +34,8 @@ CREATE TABLE IF NOT EXISTS public.payroll_runs (
   cycle_end   date NOT NULL,          -- e.g. 2026-12-05
   label       text NOT NULL,          -- e.g. "December 2026"
   created_by  uuid REFERENCES public.profiles(id),
+  locked_at   timestamptz,
+  locked_by   uuid REFERENCES public.profiles(id),
   created_at  timestamptz NOT NULL DEFAULT now(),
   updated_at  timestamptz NOT NULL DEFAULT now()
 );
@@ -72,8 +74,10 @@ CREATE TABLE IF NOT EXISTS public.payroll_entries (
   net_salary          numeric(12,2) NOT NULL DEFAULT 0,
 
   -- Email delivery tracking
-  email_sent_at       timestamptz,
-  email_error         text,
+  email_sent_at         timestamptz,
+  email_error           text,
+  sent_net_salary       numeric(12,2),
+  sent_deductions_total numeric(12,2),
 
   created_at          timestamptz NOT NULL DEFAULT now(),
   updated_at          timestamptz NOT NULL DEFAULT now(),
