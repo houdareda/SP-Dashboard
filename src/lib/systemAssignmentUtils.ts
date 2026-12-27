@@ -103,3 +103,62 @@ export function getExpenseValueForSystem(expenseRow: any, sysId: string): number
   }
   return 0;
 }
+
+/**
+ * Builds a complete `{ [systemId]: number }` map containing EVERY active marketing system
+ * (defaulting unassigned/unused systems to `0`), while preserving any extra historical keys
+ * already present in `inputExpenses`.
+ *
+ * This guarantees external webhooks (e.g., Supabase -> Google Sheets Sync) always receive the
+ * full dynamic set of active marketing systems even when an agent's UI hides unassigned systems,
+ * and automatically includes any newly created systems in the future.
+ */
+export function buildFullMarketingExpensesMap(
+  activeSystemIds: string[],
+  inputExpenses?: Record<string, any> | null,
+  legacyFallbacks?: {
+    marketing1?: number | null;
+    marketing2?: number | null;
+    marketing3?: number | null;
+  }
+): Record<string, number> {
+  const raw =
+    inputExpenses && typeof inputExpenses === "object" && !Array.isArray(inputExpenses)
+      ? inputExpenses
+      : {};
+  const result: Record<string, number> = {};
+
+  for (const sysId of activeSystemIds) {
+    if (!sysId) continue;
+    if (raw[sysId] !== undefined && raw[sysId] !== null && raw[sysId] !== "") {
+      result[sysId] = Number(raw[sysId]) || 0;
+    } else if (
+      sysId === "11111111-1111-1111-1111-111111111111" &&
+      legacyFallbacks?.marketing1 !== undefined &&
+      legacyFallbacks.marketing1 !== null
+    ) {
+      result[sysId] = Number(legacyFallbacks.marketing1) || 0;
+    } else if (
+      sysId === "22222222-2222-2222-2222-222222222222" &&
+      legacyFallbacks?.marketing2 !== undefined &&
+      legacyFallbacks.marketing2 !== null
+    ) {
+      result[sysId] = Number(legacyFallbacks.marketing2) || 0;
+    } else if (
+      sysId === "33333333-3333-3333-3333-333333333333" &&
+      legacyFallbacks?.marketing3 !== undefined &&
+      legacyFallbacks.marketing3 !== null
+    ) {
+      result[sysId] = Number(legacyFallbacks.marketing3) || 0;
+    } else {
+      result[sysId] = 0;
+    }
+  }
+
+  for (const [key, val] of Object.entries(raw)) {
+    if (!key || key in result) continue;
+    result[key] = Number(val) || 0;
+  }
+
+  return result;
+}

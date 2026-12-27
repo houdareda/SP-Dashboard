@@ -354,8 +354,10 @@ export default function OperationsClient({
         amount: parseFloat(t.amount) || 0,
       }));
 
+    const effectiveAllSystems =
+      allMarketingSystems.length > 0 ? allMarketingSystems : marketingSystems;
     const formattedMarketing: Record<string, number> = {};
-    marketingSystems.forEach((sys) => {
+    effectiveAllSystems.forEach((sys) => {
       formattedMarketing[sys.id] = parseFloat(marketingExpenses[sys.id] || "0") || 0;
     });
 
@@ -620,12 +622,17 @@ export default function OperationsClient({
       }));
 
     const effectiveAll = allMarketingSystems.length > 0 ? allMarketingSystems : marketingSystems;
-    const allowedSet = new Set(marketingSystems.map((s) => s.id));
     const numEditMarketing: Record<string, number> = {};
     effectiveAll.forEach((sys) => {
-      const parsed = parseFloat(editMarketingExpenses[sys.id] || "0") || 0;
-      if (allowedSet.has(sys.id) || parsed > 0 || editMarketingExpenses[sys.id] !== undefined) {
-        numEditMarketing[sys.id] = parsed;
+      numEditMarketing[sys.id] = parseFloat(editMarketingExpenses[sys.id] || "0") || 0;
+    });
+    const origMExp = (originalReport as any).marketingExpenses || {};
+    Object.keys(origMExp).forEach((sysId) => {
+      if (!(sysId in numEditMarketing)) {
+        numEditMarketing[sysId] =
+          editMarketingExpenses[sysId] !== undefined
+            ? parseFloat(editMarketingExpenses[sysId] || "0") || 0
+            : Number(origMExp[sysId]) || 0;
       }
     });
 

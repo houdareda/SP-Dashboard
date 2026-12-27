@@ -153,6 +153,7 @@ export async function createMarketingSystem(input: {
     // Revalidate paths where marketing systems are used
     revalidatePath("/dashboard/operations");
     revalidatePath("/dashboard/agents");
+    revalidatePath("/dashboard/management/agent-systems");
     revalidatePath("/dashboard/management/history");
     revalidatePath("/dashboard/management/edit-requests");
     revalidatePath("/dashboard/logs");

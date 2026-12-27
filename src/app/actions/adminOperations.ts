@@ -4,6 +4,7 @@ import { createClient } from "@/lib/supabaseServer";
 import { supabaseAdmin, fetchAllRows } from "@/lib/supabaseAdmin";
 import { revalidatePath } from "next/cache";
 import { getAgentCurrentCustody } from "@/app/actions/operations";
+import { buildFullMarketingExpensesMap } from "@/lib/systemAssignmentUtils";
 
 export interface AdminFundRequest {
   id: string;
@@ -1067,6 +1068,24 @@ export async function reviewEditRequest(
           return { success: false, error: approvalValidationErr };
         }
 
+        // Normalize marketing_expenses dynamically across ALL active systems before insert
+        const { data: activeSysRows } = await supabaseAdmin
+          .from("marketing_systems")
+          .select("id")
+          .eq("is_active", true)
+          .order("order_index", { ascending: true })
+          .order("created_at", { ascending: true });
+        const activeSysIds = (activeSysRows || []).map((s: any) => s.id).filter(Boolean);
+        const normalizedPastMarketing = buildFullMarketingExpensesMap(
+          activeSysIds,
+          resolvedChanges.marketing_expenses,
+          {
+            marketing1: Number(resolvedChanges.marketing_1) || 0,
+            marketing2: Number(resolvedChanges.marketing_2) || 0,
+            marketing3: Number(resolvedChanges.marketing_3) || 0,
+          }
+        );
+
         // Insert new record into daily_expenses
         const { data: insertedExpense, error: insertExpenseError } = await supabaseAdmin
           .from("daily_expenses")
@@ -1074,10 +1093,13 @@ export async function reviewEditRequest(
             agent_id: editReq.agent_id,
             expense_date: targetDate,
             total_amount: Number(resolvedChanges.total_amount) || 0,
-            marketing_expenses: resolvedChanges.marketing_expenses || {},
-            marketing_1: Number(resolvedChanges.marketing_1) || 0,
-            marketing_2: Number(resolvedChanges.marketing_2) || 0,
-            marketing_3: Number(resolvedChanges.marketing_3) || 0,
+            marketing_expenses: normalizedPastMarketing,
+            marketing_1:
+              Number(resolvedChanges.marketing_1 ?? normalizedPastMarketing["11111111-1111-1111-1111-111111111111"]) || 0,
+            marketing_2:
+              Number(resolvedChanges.marketing_2 ?? normalizedPastMarketing["22222222-2222-2222-2222-222222222222"]) || 0,
+            marketing_3:
+              Number(resolvedChanges.marketing_3 ?? normalizedPastMarketing["33333333-3333-3333-3333-333333333333"]) || 0,
             personal_expense: Number(resolvedChanges.personal_expense) || 0,
             total_cash: Number(resolvedChanges.total_cash) || 0,
           })
@@ -1216,15 +1238,35 @@ export async function reviewEditRequest(
         return { success: false, error: approvalValidationErr };
       }
 
-      // Step A: Update the base record inside daily_expenses
+      // Step A: Normalize marketing_expenses dynamically across ALL active systems, then update daily_expenses
+      const { data: activeSysRows } = await supabaseAdmin
+        .from("marketing_systems")
+        .select("id")
+        .eq("is_active", true)
+        .order("order_index", { ascending: true })
+        .order("created_at", { ascending: true });
+      const activeSysIds = (activeSysRows || []).map((s: any) => s.id).filter(Boolean);
+      const normalizedUpdatedMarketing = buildFullMarketingExpensesMap(
+        activeSysIds,
+        resolvedChanges.marketing_expenses,
+        {
+          marketing1: Number(resolvedChanges.marketing_1) || 0,
+          marketing2: Number(resolvedChanges.marketing_2) || 0,
+          marketing3: Number(resolvedChanges.marketing_3) || 0,
+        }
+      );
+
       const { error: updateExpenseError } = await supabaseAdmin
         .from("daily_expenses")
         .update({
           total_amount: Number(resolvedChanges.total_amount),
-          marketing_expenses: resolvedChanges.marketing_expenses || {},
-          marketing_1: Number(resolvedChanges.marketing_1) || 0,
-          marketing_2: Number(resolvedChanges.marketing_2) || 0,
-          marketing_3: Number(resolvedChanges.marketing_3) || 0,
+          marketing_expenses: normalizedUpdatedMarketing,
+          marketing_1:
+            Number(resolvedChanges.marketing_1 ?? normalizedUpdatedMarketing["11111111-1111-1111-1111-111111111111"]) || 0,
+          marketing_2:
+            Number(resolvedChanges.marketing_2 ?? normalizedUpdatedMarketing["22222222-2222-2222-2222-222222222222"]) || 0,
+          marketing_3:
+            Number(resolvedChanges.marketing_3 ?? normalizedUpdatedMarketing["33333333-3333-3333-3333-333333333333"]) || 0,
           personal_expense: Number(resolvedChanges.personal_expense) || 0,
           total_cash: Number(resolvedChanges.total_cash) || 0,
         })

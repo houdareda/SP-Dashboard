@@ -5,6 +5,7 @@ import { createClient } from "@/lib/supabaseServer";
 import { supabaseAdmin, fetchAllRows } from "@/lib/supabaseAdmin";
 import { revalidatePath } from "next/cache";
 import { buildApprovedSumsByWallet, fundRequestMatchesWalletPhones } from "@/lib/fundUtils";
+import { buildFullMarketingExpensesMap } from "@/lib/systemAssignmentUtils";
 
 export interface WalletWithBalance {
   id: string;
@@ -221,6 +222,26 @@ async function verifyActiveTransferRecipients(agentIds: string[]): Promise<strin
  */
 function transferTimestampForExpenseDate(expenseDate: string): string {
   return `${expenseDate}T12:00:00Z`;
+}
+
+/**
+ * Fetches all active marketing system IDs dynamically so `daily_expenses.marketing_expenses`
+ * always includes every active system (defaulting unassigned/unused systems to 0),
+ * including any new systems added in the future.
+ */
+async function fetchActiveMarketingSystemIds(): Promise<string[]> {
+  const { data, error } = await supabaseAdmin
+    .from("marketing_systems")
+    .select("id")
+    .eq("is_active", true)
+    .order("order_index", { ascending: true })
+    .order("created_at", { ascending: true });
+
+  if (error || !data) {
+    console.error("fetchActiveMarketingSystemIds error:", error);
+    return [];
+  }
+  return data.map((s: any) => s.id).filter(Boolean);
 }
 
 /**
@@ -752,11 +773,25 @@ export async function submitDailyExpenses(input: DailyExpensesInput, passwordCon
       return { success: false, error: "كلمة المرور غير صحيحة. يرجى المحاولة مرة أخرى." };
     }
 
-    // Prepare marketing expenses object and fallbacks
-    const mExpensesObj = marketingExpenses || {};
-    const legacyM1 = marketing1 !== undefined ? marketing1 : Number(mExpensesObj['11111111-1111-1111-1111-111111111111'] || 0);
-    const legacyM2 = marketing2 !== undefined ? marketing2 : Number(mExpensesObj['22222222-2222-2222-2222-222222222222'] || 0);
-    const legacyM3 = marketing3 !== undefined ? marketing3 : Number(mExpensesObj['33333333-3333-3333-3333-333333333333'] || 0);
+    // Prepare marketing expenses object dynamically normalized across ALL active systems
+    const activeSystemIds = await fetchActiveMarketingSystemIds();
+    const mExpensesObj = buildFullMarketingExpensesMap(activeSystemIds, marketingExpenses, {
+      marketing1,
+      marketing2,
+      marketing3,
+    });
+    const legacyM1 =
+      marketing1 !== undefined
+        ? marketing1
+        : Number(mExpensesObj["11111111-1111-1111-1111-111111111111"] || 0);
+    const legacyM2 =
+      marketing2 !== undefined
+        ? marketing2
+        : Number(mExpensesObj["22222222-2222-2222-2222-222222222222"] || 0);
+    const legacyM3 =
+      marketing3 !== undefined
+        ? marketing3
+        : Number(mExpensesObj["33333333-3333-3333-3333-333333333333"] || 0);
 
     // 4-A. If this is a Past-Date Expense Request (or backdated submission requiring Admin/SeniorAgent approval)
     if (isPastDateRequest) {
@@ -1127,13 +1162,29 @@ export async function submitEditExpenseRequest(
       return { success: false, error: "لم تقم بتعديل أي قيم. يجب تغيير قيمة واحدة على الأقل لتقديم طلب تعديل." };
     }
 
-    // Format changes to JSON specification
+    // Format changes to JSON specification (normalized across all active marketing systems)
+    const activeSystemIds = await fetchActiveMarketingSystemIds();
+    const normalizedEditMarketing = buildFullMarketingExpensesMap(activeSystemIds, reqM, {
+      marketing1: requestedChanges.marketing1 ?? Number(originalExpense.marketing_1 || 0),
+      marketing2: requestedChanges.marketing2 ?? Number(originalExpense.marketing_2 || 0),
+      marketing3: requestedChanges.marketing3 ?? Number(originalExpense.marketing_3 || 0),
+    });
+
     const dbRequestedChanges = {
       total_amount: requestedChanges.totalAmount,
-      marketing_expenses: reqM,
-      marketing_1: reqM['11111111-1111-1111-1111-111111111111'] ?? requestedChanges.marketing1 ?? Number(originalExpense.marketing_1 || 0),
-      marketing_2: reqM['22222222-2222-2222-2222-222222222222'] ?? requestedChanges.marketing2 ?? Number(originalExpense.marketing_2 || 0),
-      marketing_3: reqM['33333333-3333-3333-3333-333333333333'] ?? requestedChanges.marketing3 ?? Number(originalExpense.marketing_3 || 0),
+      marketing_expenses: normalizedEditMarketing,
+      marketing_1:
+        normalizedEditMarketing["11111111-1111-1111-1111-111111111111"] ??
+        requestedChanges.marketing1 ??
+        Number(originalExpense.marketing_1 || 0),
+      marketing_2:
+        normalizedEditMarketing["22222222-2222-2222-2222-222222222222"] ??
+        requestedChanges.marketing2 ??
+        Number(originalExpense.marketing_2 || 0),
+      marketing_3:
+        normalizedEditMarketing["33333333-3333-3333-3333-333333333333"] ??
+        requestedChanges.marketing3 ??
+        Number(originalExpense.marketing_3 || 0),
       personal_expense: requestedChanges.personalExpense,
       transfers: requestedChanges.transfers.map((t) => ({
         to_agent_id: t.to_agent_id,
