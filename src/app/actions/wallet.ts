@@ -3,6 +3,7 @@
 import { createClient } from "@/lib/supabaseServer";
 import { supabaseAdmin } from "@/lib/supabaseAdmin";
 import { MONTHLY_WALLET_LIMIT } from "@/lib/constants";
+import { buildApprovedSumsByWallet } from "@/lib/fundUtils";
 
 
 export interface WalletData {
@@ -84,21 +85,21 @@ export async function getWallets() {
       const lastDay = new Date(Number(year), Number(month), 0).getDate();
       const endOfMonth = `${year}-${month}-${String(lastDay).padStart(2, "0")}`;
 
-      // Fetch approved requests for all wallets in the current month
-      const walletIds = wallets.map((w) => w.id);
+      // Fetch approved requests for all wallets' agents in the current month (including multi-wallet requests)
+      const agentIds = Array.from(new Set(wallets.map((w) => w.agent_id).filter(Boolean)));
       const { data: approvedRequests } = await supabaseAdmin
         .from("fund_requests")
-        .select("wallet_id, amount_approved")
+        .select("wallet_id, amount_approved, is_multi_wallet, multi_wallet_data")
         .eq("status", "approved")
-        .in("wallet_id", walletIds)
+        .in("agent_id", agentIds)
         .gte("request_date", startOfMonth)
         .lte("request_date", endOfMonth);
 
+      const approvedByWallet = buildApprovedSumsByWallet(approvedRequests || []);
+
       walletsWithTotals = wallets.map((w) => {
         const starting = Number(w.start_of_month_balance) || 0;
-        const approvedSum = (approvedRequests || [])
-          .filter((req) => req.wallet_id === w.id)
-          .reduce((sum, req) => sum + (Number(req.amount_approved) || 0), 0);
+        const approvedSum = approvedByWallet[w.id] || 0;
         const currentMonthTotal = starting + approvedSum;
         return {
           ...w,
@@ -353,28 +354,33 @@ export async function verifyMonthlyBalances(balances: { walletId: string; balanc
       return { success: false, error: "لا توجد بيانات أرصدة لتحديثها." };
     }
 
+    for (const item of balances) {
+      if (!item.walletId || item.balance === undefined || item.balance === null || isNaN(item.balance) || item.balance < 0) {
+        return { success: false, error: "أحد المدخلات غير صالحة. يرجى التأكد من إدخال رصيد صحيح." };
+      }
+    }
+
     const supabase = await createClient();
     const nowISO = new Date().toISOString();
 
-    // Perform balance updates in database
-    for (const item of balances) {
-      if (item.balance === undefined || item.balance === null || isNaN(item.balance)) {
-        return { success: false, error: "أحد المدخلات غير صالحة. يرجى التأكد من إدخال رصيد صحيح." };
-      }
+    // Perform balance updates concurrently after upfront validation
+    const updateResults = await Promise.all(
+      balances.map((item) =>
+        supabase
+          .from("wallets")
+          .update({
+            start_of_month_balance: item.balance,
+            last_verified_at: nowISO,
+          })
+          .eq("id", item.walletId)
+          .eq("agent_id", user.id) // Secure RLS constraint
+      )
+    );
 
-      const { error } = await supabase
-        .from("wallets")
-        .update({
-          start_of_month_balance: item.balance,
-          last_verified_at: nowISO,
-        })
-        .eq("id", item.walletId)
-        .eq("agent_id", user.id); // Secure RLS constraint
-
-      if (error) {
-        console.error(`verifyMonthlyBalances: error updating wallet ${item.walletId}:`, error);
-        return { success: false, error: `فشل تحديث المحفظة: ${error.message}` };
-      }
+    const firstFailure = updateResults.find((r) => r.error);
+    if (firstFailure?.error) {
+      console.error("verifyMonthlyBalances: error updating wallets:", firstFailure.error);
+      return { success: false, error: `فشل تحديث المحفظة: ${firstFailure.error.message}` };
     }
 
     return { success: true };

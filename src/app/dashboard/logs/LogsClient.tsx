@@ -29,6 +29,7 @@ import {
   getAgentCustodyTransfersPaginated,
 } from "@/app/actions/operations";
 import { MarketingSystem } from "@/app/actions/marketingSystems";
+import { extractFundRequestWallets } from "@/lib/fundUtils";
 
 interface LogsClientProps {
   initialFundRequests: any[];
@@ -40,6 +41,7 @@ interface LogsClientProps {
   initialCustodyTransfers?: any[];
   initialTransferCount?: number;
   marketingSystems?: MarketingSystem[];
+  allMarketingSystems?: MarketingSystem[];
 }
 
 type TabType = "fund-requests" | "daily-expenses" | "edit-requests" | "custody-transfers";
@@ -54,6 +56,7 @@ export default function LogsClient({
   initialCustodyTransfers = [],
   initialTransferCount = 0,
   marketingSystems = [],
+  allMarketingSystems = [],
 }: LogsClientProps) {
   const [activeTab, setActiveTab] = useState<TabType>("fund-requests");
 
@@ -754,7 +757,9 @@ export default function LogsClient({
                     </tr>
                   </thead>
                   <tbody>
-                    {fundRequests.map((req) => (
+                    {fundRequests.map((req) => {
+                      const multiWallets = extractFundRequestWallets(req);
+                      return (
                       <tr
                         key={req.id}
                         className="border-b border-brand-border/20 text-xs text-white/80 hover:bg-white/[0.02] transition-colors"
@@ -768,8 +773,8 @@ export default function LogsClient({
                               <span className="inline-block px-1.5 py-0.5 text-[8.5px] font-extrabold bg-brand-accent/20 text-brand-accent border border-brand-accent/30 rounded-md mb-1">
                                 متعدد المحافظ
                               </span>
-                              {Array.isArray(req.multi_wallet_data) ? (
-                                req.multi_wallet_data.map((item: any, idx: number) => (
+                              {multiWallets.length > 0 ? (
+                                multiWallets.map((item: any, idx: number) => (
                                   <div key={idx} className="text-[10px] font-semibold text-white/80">
                                     {item.phone_number} {item.esim_number ? `(${item.esim_number})` : ""}
                                   </div>
@@ -784,11 +789,11 @@ export default function LogsClient({
                         </td>
                         <td className="py-4 font-bold text-white font-inter text-sm">
                           <div>{Number(req.amount_requested).toLocaleString("en-US")}</div>
-                          {req.is_multi_wallet && Array.isArray(req.multi_wallet_data) && (
+                          {req.is_multi_wallet && multiWallets.length > 0 && (
                             <div className="text-[9.5px] text-brand-dim/80 space-y-0.5 mt-0.5 font-normal font-inter">
-                              {req.multi_wallet_data.map((item: any, idx: number) => (
+                              {multiWallets.map((item: any, idx: number) => (
                                 <div key={idx}>
-                                  {Number(item.amount_requested || item.amount).toLocaleString("en-US")}
+                                  {Number(item.amount_requested ?? item.amount ?? 0).toLocaleString("en-US")}
                                 </div>
                               ))}
                             </div>
@@ -800,11 +805,11 @@ export default function LogsClient({
                               <span className="font-bold text-brand-accent text-sm">
                                 {Number(req.amount_approved).toLocaleString("en-US")}
                               </span>
-                              {req.is_multi_wallet && Array.isArray(req.multi_wallet_data) && (
+                              {req.is_multi_wallet && multiWallets.length > 0 && (
                                 <div className="text-[9.5px] text-brand-dim/80 space-y-0.5 mt-0.5 font-normal font-inter">
-                                  {req.multi_wallet_data.map((item: any, idx: number) => (
+                                  {multiWallets.map((item: any, idx: number) => (
                                     <div key={idx}>
-                                      {Number(item.amount_approved).toLocaleString("en-US")}
+                                      {Number(item.amount_approved ?? 0).toLocaleString("en-US")}
                                     </div>
                                   ))}
                                 </div>
@@ -829,7 +834,8 @@ export default function LogsClient({
                           )}
                         </td>
                       </tr>
-                    ))}
+                      );
+                    })}
                   </tbody>
                 </table>
                 {renderPaginationControls(fundPage, fundCount, Math.ceil(fundCount / 20), setFundPage)}
@@ -853,17 +859,10 @@ export default function LogsClient({
                       <th className="pb-3.5 pr-2 font-bold">تاريخ التقرير</th>
                       <th className="pb-3.5 font-bold">توتال الكاش</th>
                       <th className="pb-3.5 font-bold">إجمالي المصروفات</th>
-                      {marketingSystems.length > 0 ? (
+                      {marketingSystems.length > 0 &&
                         marketingSystems.map((sys) => (
                           <th key={sys.id} className="pb-3.5 font-bold">{sys.name}</th>
-                        ))
-                      ) : (
-                        <>
-                          <th className="pb-3.5 font-bold">تسويق 1</th>
-                          <th className="pb-3.5 font-bold">تسويق 2</th>
-                          <th className="pb-3.5 font-bold">تسويق 3</th>
-                        </>
-                      )}
+                        ))}
                       <th className="pb-3.5 pl-2 font-bold">شخصي / نثريات</th>
                     </tr>
                   </thead>
@@ -883,7 +882,7 @@ export default function LogsClient({
                         <td className="py-4 font-inter text-white/90">
                           {Number(exp.total_amount).toLocaleString("en-US")}
                         </td>
-                        {marketingSystems.length > 0 ? (
+                        {marketingSystems.length > 0 &&
                           marketingSystems.map((sys) => {
                             const val = exp.marketing_expenses?.[sys.id] ?? (
                               sys.id === '11111111-1111-1111-1111-111111111111' ? exp.marketing_1 :
@@ -895,20 +894,7 @@ export default function LogsClient({
                                 {Number(val || 0).toLocaleString("en-US")}
                               </td>
                             );
-                          })
-                        ) : (
-                          <>
-                            <td className="py-4 font-inter text-white/90">
-                              {Number(exp.marketing_1).toLocaleString("en-US")}
-                            </td>
-                            <td className="py-4 font-inter text-white/90">
-                              {Number(exp.marketing_2).toLocaleString("en-US")}
-                            </td>
-                            <td className="py-4 font-inter text-white/90">
-                              {Number(exp.marketing_3).toLocaleString("en-US")}
-                            </td>
-                          </>
-                        )}
+                          })}
                         <td className="py-4 pl-2 font-inter text-white/90">
                           {Number(exp.personal_expense).toLocaleString("en-US")}
                         </td>
@@ -981,25 +967,18 @@ export default function LogsClient({
                               )}
                               <div>إجمالي جديد: <strong className="text-white font-inter">{changes.total_amount}</strong></div>
                               <div className="grid grid-cols-2 gap-x-2 gap-y-0.5 mt-1 border-t border-brand-border/10 pt-1">
-                                {marketingSystems.length > 0 ? (
-                                  marketingSystems.map((sys) => {
+                                {(allMarketingSystems.length > 0 ? allMarketingSystems : marketingSystems).map((sys) => {
                                     const val = changes.marketing_expenses?.[sys.id] ?? (
                                       sys.id === '11111111-1111-1111-1111-111111111111' ? changes.marketing_1 :
                                       sys.id === '22222222-2222-2222-2222-222222222222' ? changes.marketing_2 :
                                       sys.id === '33333333-3333-3333-3333-333333333333' ? changes.marketing_3 : undefined
                                     );
-                                    if (val === undefined) return null;
+                                    const isAllowed = marketingSystems.some((m) => m.id === sys.id);
+                                    if (val === undefined || (!isAllowed && Number(val || 0) === 0)) return null;
                                     return (
                                       <div key={sys.id}>{sys.name}: <span className="font-inter">{val}</span></div>
                                     );
-                                  })
-                                ) : (
-                                  <>
-                                    <div>تسويق 1: <span className="font-inter">{changes.marketing_1}</span></div>
-                                    <div>تسويق 2: <span className="font-inter">{changes.marketing_2}</span></div>
-                                    <div>تسويق 3: <span className="font-inter">{changes.marketing_3}</span></div>
-                                  </>
-                                )}
+                                  })}
                                 <div>شخصي: <span className="font-inter">{changes.personal_expense}</span></div>
                               </div>
                             </div>
@@ -1208,14 +1187,15 @@ export default function LogsClient({
                     </div>
                   </div>
 
-                  {/* Marketing Systems */}
-                  {marketingSystems.length > 0 ? (
-                    marketingSystems.map((sys) => {
+                  {/* Marketing Systems (Allowed + any historical non-zero on this report) */}
+                  {(allMarketingSystems.length > 0 ? allMarketingSystems : marketingSystems).map((sys) => {
                       const val = selectedExpense.marketing_expenses?.[sys.id] ?? (
                         sys.id === '11111111-1111-1111-1111-111111111111' ? selectedExpense.marketing_1 :
                         sys.id === '22222222-2222-2222-2222-222222222222' ? selectedExpense.marketing_2 :
                         sys.id === '33333333-3333-3333-3333-333333333333' ? selectedExpense.marketing_3 : 0
                       );
+                      const isAllowed = marketingSystems.some((m) => m.id === sys.id);
+                      if (!isAllowed && Number(val || 0) === 0) return null;
                       return (
                         <div key={sys.id} className="space-y-1.5">
                           <span className="block text-[11px] font-semibold text-brand-dim">{sys.name}</span>
@@ -1224,29 +1204,7 @@ export default function LogsClient({
                           </div>
                         </div>
                       );
-                    })
-                  ) : (
-                    <>
-                      <div className="space-y-1.5">
-                        <span className="block text-[11px] font-semibold text-brand-dim">مصاريف ماركتنج 1</span>
-                        <div className="bg-[#070814]/40 border border-brand-border/40 px-4 py-3 rounded-xl text-xs text-white/90 font-inter text-left dir-ltr">
-                          {Number(selectedExpense.marketing_1 || 0).toLocaleString("en-US")}
-                        </div>
-                      </div>
-                      <div className="space-y-1.5">
-                        <span className="block text-[11px] font-semibold text-brand-dim">مصاريف ماركتنج 2</span>
-                        <div className="bg-[#070814]/40 border border-brand-border/40 px-4 py-3 rounded-xl text-xs text-white/90 font-inter text-left dir-ltr">
-                          {Number(selectedExpense.marketing_2 || 0).toLocaleString("en-US")}
-                        </div>
-                      </div>
-                      <div className="space-y-1.5">
-                        <span className="block text-[11px] font-semibold text-brand-dim">مصاريف ماركتنج 3</span>
-                        <div className="bg-[#070814]/40 border border-brand-border/40 px-4 py-3 rounded-xl text-xs text-white/90 font-inter text-left dir-ltr">
-                          {Number(selectedExpense.marketing_3 || 0).toLocaleString("en-US")}
-                        </div>
-                      </div>
-                    </>
-                  )}
+                    })}
 
                   {/* Total Expenses */}
                   <div className="space-y-1.5">

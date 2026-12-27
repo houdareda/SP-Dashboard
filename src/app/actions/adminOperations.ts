@@ -3,6 +3,7 @@
 import { createClient } from "@/lib/supabaseServer";
 import { supabaseAdmin, fetchAllRows } from "@/lib/supabaseAdmin";
 import { revalidatePath } from "next/cache";
+import { getAgentCurrentCustody } from "@/app/actions/operations";
 
 export interface AdminFundRequest {
   id: string;
@@ -17,6 +18,7 @@ export interface AdminFundRequest {
   created_at: string;
   wallet_balance: number;
   wallet_remaining_limit?: number;
+  multi_wallet_balances?: Record<string, { balance: number; remainingLimit: number }>;
   is_multi_wallet?: boolean;
   multi_wallet_data?: any;
   agent: {
@@ -41,6 +43,9 @@ import {
   FundRequestEditRecord,
   extractFundRequestEditHistory,
   extractFundRequestWallets,
+  buildApprovedSumsByWallet,
+  getApprovedAmountForWallet,
+  fundRequestMatchesWalletPhones,
 } from "@/lib/fundUtils";
 
 export interface EditExpenseRequestData {
@@ -99,6 +104,128 @@ async function getCurrentUser() {
     data: { user },
   } = await supabase.auth.getUser();
   return user;
+}
+
+/**
+ * Returns the authenticated active user with their role from `profiles`, or null if unauthenticated/deactivated.
+ */
+async function getAuthenticatedViewer(): Promise<{
+  id: string;
+  role: string;
+  full_name: string;
+} | null> {
+  const user = await getCurrentUser();
+  if (!user) return null;
+
+  const { data: profile } = await supabaseAdmin
+    .from("profiles")
+    .select("id, role, full_name, is_active")
+    .eq("id", user.id)
+    .single();
+
+  if (!profile || profile.is_active === false) return null;
+  return {
+    id: profile.id,
+    role: profile.role,
+    full_name: profile.full_name || "",
+  };
+}
+
+function sumMarketingFromChanges(
+  obj?: Record<string, any> | null,
+  m1?: number | null,
+  m2?: number | null,
+  m3?: number | null
+): number {
+  if (obj && typeof obj === "object" && Object.keys(obj).length > 0) {
+    return Object.values(obj).reduce((a: number, b: any) => a + (Number(b) || 0), 0);
+  }
+  return (Number(m1) || 0) + (Number(m2) || 0) + (Number(m3) || 0);
+}
+
+/**
+ * Server-side validation of amounts, active recipients, and live custody balance
+ * right before approving an edit request or past-date expense request.
+ */
+async function validateExpenseApprovalOnCommit(params: {
+  agentId: string;
+  resolvedChanges: any;
+  custodyBeforeReport: number;
+}): Promise<string | null> {
+  const { agentId, resolvedChanges, custodyBeforeReport } = params;
+  if (!resolvedChanges) return "بيانات التقرير المقترحة غير صالحة.";
+
+  const totalAmount = Number(resolvedChanges.total_amount ?? 0);
+  const personalExpense = Number(resolvedChanges.personal_expense ?? 0);
+  const mObj =
+    resolvedChanges.marketing_expenses && typeof resolvedChanges.marketing_expenses === "object"
+      ? resolvedChanges.marketing_expenses
+      : {};
+  const marketingValues =
+    Object.keys(mObj).length > 0
+      ? Object.values(mObj).map((v) => Number(v))
+      : [
+          Number(resolvedChanges.marketing_1 ?? 0),
+          Number(resolvedChanges.marketing_2 ?? 0),
+          Number(resolvedChanges.marketing_3 ?? 0),
+        ];
+
+  const isBad = (n: number) => !Number.isFinite(n) || n < 0;
+  if (isBad(totalAmount) || isBad(personalExpense) || marketingValues.some(isBad)) {
+    return "قيم المصروفات المقترحة يجب أن تكون أرقاماً صحيحة وغير سالبة.";
+  }
+
+  const rawTransfers: Array<{ to_agent_id: string; amount: number }> = Array.isArray(
+    resolvedChanges.transfers
+  )
+    ? resolvedChanges.transfers
+    : [];
+
+  const seenRecipients = new Set<string>();
+  let transfersSum = 0;
+
+  for (const t of rawTransfers) {
+    const amt = Number(t.amount);
+    if (!t.to_agent_id || !Number.isFinite(amt) || amt <= 0) {
+      return "مبلغ تحويل العهدة المقترح غير صالح.";
+    }
+    if (t.to_agent_id === agentId) {
+      return "لا يمكن للموظف تحويل عهدة لنفسه.";
+    }
+    if (seenRecipients.has(t.to_agent_id)) {
+      return "يوجد تكرار لنفس الزميل المستلم في تحويلات العهدة.";
+    }
+    seenRecipients.add(t.to_agent_id);
+    transfersSum += amt;
+  }
+
+  if (seenRecipients.size > 0) {
+    const recIds = Array.from(seenRecipients);
+    const { data: recipients, error: recErr } = await supabaseAdmin
+      .from("profiles")
+      .select("id, full_name, is_active")
+      .in("id", recIds);
+
+    if (recErr) return "حدث خطأ أثناء التحقق من حسابات مستلمي العهدة.";
+    const recMap = new Map<string, any>((recipients || []).map((r: any) => [r.id, r]));
+    for (const id of recIds) {
+      const rec = recMap.get(id);
+      if (!rec) return "أحد الزملاء المحددين لاستلام العهدة غير موجود.";
+      if (rec.is_active === false) {
+        return `لا يمكن اعتماد التحويل لأن حساب المستلم (${rec.full_name}) موقوف حالياً.`;
+      }
+    }
+  }
+
+  if (transfersSum > 0) {
+    const expensesSum = personalExpense + marketingValues.reduce((a, b) => a + b, 0);
+    const availableForTransfers = Math.max(0, custodyBeforeReport - expensesSum);
+    if (transfersSum - availableForTransfers > 0.001) {
+      return `لا يمكن اعتماد الطلب: إجمالي تحويلات العهدة (${transfersSum.toLocaleString("en-US")} ج.م) يتجاوز العهدة المتاحة حالياً للموظف (${availableForTransfers.toLocaleString("en-US")} ج.م) بعد خصم مصروفات التقرير.`;
+    }
+  }
+
+  return null;
 }
 
 /**
@@ -184,37 +311,52 @@ export async function getAdminFundRequests() {
     const lastDay = new Date(Number(year), Number(month), 0).getDate();
     const endOfMonth = `${year}-${month}-${String(lastDay).padStart(2, "0")}`;
 
-    // Fetch approved requests in the current month to calculate current balances
-    const { data: approvedRequests, error: approvedError } = await supabaseAdmin
-      .from("fund_requests")
-      .select("wallet_id, amount_approved")
-      .eq("status", "approved")
-      .gte("request_date", startOfMonth)
-      .lte("request_date", endOfMonth);
+    // Fetch approved requests in the current month (including multi-wallet breakdowns) to calculate current balances
+    const approvedRequests = await fetchAllRows(
+      "fund_requests",
+      "wallet_id, amount_approved, is_multi_wallet, multi_wallet_data",
+      (q) =>
+        q
+          .eq("status", "approved")
+          .gte("request_date", startOfMonth)
+          .lte("request_date", endOfMonth)
+    );
 
-    if (approvedError) {
-      console.error("Error fetching approved requests for balances:", approvedError);
-      return { success: false, error: "حدث خطأ أثناء حساب أرصدة المحافظ." };
-    }
+    const approvedByWallet = buildApprovedSumsByWallet(approvedRequests);
 
     // Create a dictionary of current calculated balances for wallets
     const walletBalances: Record<string, number> = {};
     for (const w of wallets) {
       const starting = Number(w.start_of_month_balance) || 0;
-      const approvedSum = (approvedRequests || [])
-        .filter((req) => req.wallet_id === w.id)
-        .reduce((sum, req) => sum + (Number(req.amount_approved) || 0), 0);
+      const approvedSum = approvedByWallet[w.id] || 0;
       walletBalances[w.id] = starting + approvedSum;
     }
 
-    // Blend wallet balances into requests data
+    // Blend wallet balances into requests data (including per-wallet balances for multi-wallet requests)
     const formattedRequests: AdminFundRequest[] = (requests || []).map((req: any) => {
       const balance = walletBalances[req.wallet_id] || 0;
       const remainingLimit = Math.max(0, 200000 - balance);
+      let multiWalletBalances: Record<string, { balance: number; remainingLimit: number }> | undefined =
+        undefined;
+
+      if (req.is_multi_wallet && Array.isArray(req.multi_wallet_data)) {
+        multiWalletBalances = {};
+        for (const item of extractFundRequestWallets(req)) {
+          if (item.wallet_id) {
+            const wBal = walletBalances[item.wallet_id] || 0;
+            multiWalletBalances[item.wallet_id] = {
+              balance: wBal,
+              remainingLimit: Math.max(0, 200000 - wBal),
+            };
+          }
+        }
+      }
+
       return {
         ...req,
         wallet_balance: balance,
         wallet_remaining_limit: remainingLimit,
+        ...(multiWalletBalances ? { multi_wallet_balances: multiWalletBalances } : {}),
       };
     });
 
@@ -254,8 +396,8 @@ export async function getAdminFundRequests() {
  */
 export async function getSingleFundRequest(requestId: string) {
   try {
-    const user = await getCurrentUser();
-    if (!user) {
+    const viewer = await getAuthenticatedViewer();
+    if (!viewer) {
       return { success: false, error: "غير مصرح بالعملية. الرجاء تسجيل الدخول أولاً." };
     }
 
@@ -274,44 +416,66 @@ export async function getSingleFundRequest(requestId: string) {
       return { success: false, error: "لم يتم العثور على طلب شحن الرصيد." };
     }
 
-    // Calculate smart balance
+    const isStaff =
+      viewer.role === "admin" || viewer.role === "accountant" || viewer.role === "senioragent";
+    if (!isStaff && request.agent_id !== viewer.id) {
+      return { success: false, error: "غير مصرح لك بعرض هذا الطلب." };
+    }
+
+    // Calculate smart balance (both primary wallet and multi-wallet breakdown if applicable)
     let walletBalance = 0;
-    const walletId = request.wallet_id;
-    if (walletId) {
-      const { data: wallet } = await supabaseAdmin
-        .from("wallets")
-        .select("start_of_month_balance")
-        .eq("id", walletId)
-        .single();
+    let multiWalletBalances: Record<string, { balance: number; remainingLimit: number }> | undefined =
+      undefined;
 
-      const formatter = new Intl.DateTimeFormat("en-US", {
-        timeZone: "Africa/Cairo",
-        year: "numeric",
-        month: "2-digit",
-      });
-      const parts = formatter.formatToParts(new Date());
-      const year = parts.find((p) => p.type === "year")?.value;
-      const month = parts.find((p) => p.type === "month")?.value;
+    const formatter = new Intl.DateTimeFormat("en-US", {
+      timeZone: "Africa/Cairo",
+      year: "numeric",
+      month: "2-digit",
+    });
+    const parts = formatter.formatToParts(new Date());
+    const year = parts.find((p) => p.type === "year")?.value;
+    const month = parts.find((p) => p.type === "month")?.value;
 
-      if (wallet && year && month) {
-        const startOfMonth = `${year}-${month}-01`;
-        const lastDay = new Date(Number(year), Number(month), 0).getDate();
-        const endOfMonth = `${year}-${month}-${String(lastDay).padStart(2, "0")}`;
+    if (year && month) {
+      const startOfMonth = `${year}-${month}-01`;
+      const lastDay = new Date(Number(year), Number(month), 0).getDate();
+      const endOfMonth = `${year}-${month}-${String(lastDay).padStart(2, "0")}`;
 
-        const { data: approvedRequests } = await supabaseAdmin
+      const [{ data: agentWallets }, { data: approvedRequests }] = await Promise.all([
+        supabaseAdmin
+          .from("wallets")
+          .select("id, start_of_month_balance")
+          .eq("agent_id", request.agent_id),
+        supabaseAdmin
           .from("fund_requests")
-          .select("amount_approved")
+          .select("wallet_id, amount_approved, is_multi_wallet, multi_wallet_data")
           .eq("status", "approved")
-          .eq("wallet_id", walletId)
+          .eq("agent_id", request.agent_id)
           .gte("request_date", startOfMonth)
-          .lte("request_date", endOfMonth);
+          .lte("request_date", endOfMonth),
+      ]);
 
-        const starting = Number(wallet.start_of_month_balance) || 0;
-        const approvedSum = (approvedRequests || []).reduce(
-          (sum, req) => sum + (Number(req.amount_approved) || 0),
-          0
-        );
-        walletBalance = starting + approvedSum;
+      const approvedByWallet = buildApprovedSumsByWallet(approvedRequests || []);
+      const balancesById: Record<string, number> = {};
+      for (const w of agentWallets || []) {
+        balancesById[w.id] = (Number(w.start_of_month_balance) || 0) + (approvedByWallet[w.id] || 0);
+      }
+
+      if (request.wallet_id) {
+        walletBalance = balancesById[request.wallet_id] || 0;
+      }
+
+      if (request.is_multi_wallet && Array.isArray(request.multi_wallet_data)) {
+        multiWalletBalances = {};
+        for (const item of extractFundRequestWallets(request)) {
+          if (item.wallet_id) {
+            const wBal = balancesById[item.wallet_id] || 0;
+            multiWalletBalances[item.wallet_id] = {
+              balance: wBal,
+              remainingLimit: Math.max(0, 200000 - wBal),
+            };
+          }
+        }
       }
     }
 
@@ -320,6 +484,7 @@ export async function getSingleFundRequest(requestId: string) {
       ...request,
       wallet_balance: walletBalance,
       wallet_remaining_limit: remainingLimit,
+      ...(multiWalletBalances ? { multi_wallet_balances: multiWalletBalances } : {}),
     };
 
     return { success: true, request: formattedRequest };
@@ -393,12 +558,15 @@ export async function reviewFundRequest(
 
     if (status === "approved") {
       if (request.is_multi_wallet && Array.isArray(request.multi_wallet_data)) {
+        const validWalletItems = extractFundRequestWallets(request);
+        const auditItems = request.multi_wallet_data.filter((item: any) => item && item.__audit);
+
         if (multiApprovedBreakdown && Array.isArray(multiApprovedBreakdown) && multiApprovedBreakdown.length > 0) {
           // Explicit individual amounts flow
           let totalApproved = 0;
           const updatedMultiData: any[] = [];
 
-          for (const item of request.multi_wallet_data) {
+          for (const item of validWalletItems) {
             const breakdownItem = multiApprovedBreakdown.find((b) => b.walletId === item.wallet_id);
             const itemApproved = breakdownItem ? breakdownItem.amountApproved : 0;
             totalApproved += itemApproved;
@@ -407,34 +575,6 @@ export async function reviewFundRequest(
               ...item,
               amount_approved: itemApproved,
             });
-
-            if (itemApproved > 0) {
-              // Fetch and update the individual wallet
-              const { data: wallet, error: walletError } = await supabaseAdmin
-                .from("wallets")
-                .select("current_balance, approved_monthly_requests")
-                .eq("id", item.wallet_id)
-                .single();
-
-              if (walletError || !wallet) {
-                console.error("Error fetching wallet details on approval:", walletError);
-              } else {
-                const newVal = (Number(wallet.current_balance) || 0) + itemApproved;
-                const newApproved = (Number(wallet.approved_monthly_requests) || 0) + itemApproved;
-
-                const { error: walletUpdateErr } = await supabaseAdmin
-                  .from("wallets")
-                  .update({
-                    current_balance: newVal,
-                    approved_monthly_requests: newApproved,
-                  })
-                  .eq("id", item.wallet_id);
-
-                if (walletUpdateErr) {
-                  console.error("Error updating wallet balance on approval:", walletUpdateErr);
-                }
-              }
-            }
           }
 
           if (totalApproved <= 0) {
@@ -442,7 +582,7 @@ export async function reviewFundRequest(
           }
 
           updateData.amount_approved = totalApproved;
-          updateData.multi_wallet_data = updatedMultiData;
+          updateData.multi_wallet_data = [...updatedMultiData, ...auditItems];
         } else {
           // Fallback to proportional distribution flow if not provided
           const finalAmount = approvedAmount !== undefined ? approvedAmount : request.amount_requested;
@@ -454,40 +594,14 @@ export async function reviewFundRequest(
           const ratio = finalAmount / request.amount_requested;
           const updatedMultiData: any[] = [];
 
-          for (const item of request.multi_wallet_data) {
+          for (const item of validWalletItems) {
             const itemApproved = Math.round((item.amount_requested || item.amount) * ratio * 100) / 100;
             updatedMultiData.push({
               ...item,
               amount_approved: itemApproved,
             });
-
-            // Fetch and update the individual wallet
-            const { data: wallet, error: walletError } = await supabaseAdmin
-              .from("wallets")
-              .select("current_balance, approved_monthly_requests")
-              .eq("id", item.wallet_id)
-              .single();
-
-            if (walletError || !wallet) {
-              console.error("Error fetching wallet details on approval:", walletError);
-            } else {
-              const newVal = (Number(wallet.current_balance) || 0) + itemApproved;
-              const newApproved = (Number(wallet.approved_monthly_requests) || 0) + itemApproved;
-
-              const { error: walletUpdateErr } = await supabaseAdmin
-                .from("wallets")
-                .update({
-                  current_balance: newVal,
-                  approved_monthly_requests: newApproved,
-                })
-                .eq("id", item.wallet_id);
-
-              if (walletUpdateErr) {
-                console.error("Error updating wallet balance on approval:", walletUpdateErr);
-              }
-            }
           }
-          updateData.multi_wallet_data = updatedMultiData;
+          updateData.multi_wallet_data = [...updatedMultiData, ...auditItems];
         }
       } else {
         // Single wallet flow
@@ -496,40 +610,18 @@ export async function reviewFundRequest(
           return { success: false, error: "يجب إدخال مبلغ معتمد صحيح أكبر من الصفر." };
         }
         updateData.amount_approved = finalAmount;
-
-        const { data: wallet, error: walletError } = await supabaseAdmin
-          .from("wallets")
-          .select("current_balance, approved_monthly_requests")
-          .eq("id", request.wallet_id)
-          .single();
-
-        if (walletError || !wallet) {
-          console.error("Error fetching wallet details on approval:", walletError);
-        } else {
-          const newVal = (Number(wallet.current_balance) || 0) + finalAmount;
-          const newApproved = (Number(wallet.approved_monthly_requests) || 0) + finalAmount;
-
-          const { error: walletUpdateErr } = await supabaseAdmin
-            .from("wallets")
-            .update({
-              current_balance: newVal,
-              approved_monthly_requests: newApproved,
-            })
-            .eq("id", request.wallet_id);
-
-          if (walletUpdateErr) {
-            console.error("Error updating wallet balance on approval:", walletUpdateErr);
-            return { success: false, error: "حدث خطأ أثناء تحديث رصيد المحفظة." };
-          }
-        }
       }
     } else {
       updateData.amount_approved = 0;
       if (request.is_multi_wallet && Array.isArray(request.multi_wallet_data)) {
-        updateData.multi_wallet_data = request.multi_wallet_data.map((item: any) => ({
-          ...item,
-          amount_approved: 0,
-        }));
+        updateData.multi_wallet_data = request.multi_wallet_data.map((item: any) =>
+          item && item.__audit
+            ? item
+            : {
+                ...item,
+                amount_approved: 0,
+              }
+        );
       }
     }
 
@@ -829,32 +921,39 @@ export async function getPendingEditRequests() {
       return { success: false, error: "حدث خطأ أثناء جلب طلبات تعديل المصاريف." };
     }
 
-    // 3. For each request, fetch the original transfers associated with the expense (if expense_id exists)
-    const requestDataList: EditExpenseRequestData[] = [];
-    for (const req of (requests || [])) {
-      let transfers: any[] = [];
-      if (req.expense_id) {
-        const { data: tData, error: transfersError } = await supabaseAdmin
-          .from("expense_transfers")
-          .select(`
-            id,
-            amount,
-            to_agent_id,
-            to_agent:profiles!expense_transfers_to_agent_id_fkey(full_name)
-          `)
-          .eq("expense_id", req.expense_id);
+    // 3. Batch-fetch original transfers for all requests that reference an existing expense_id (single query)
+    const expenseIds = Array.from(
+      new Set((requests || []).map((r: any) => r.expense_id).filter(Boolean))
+    ) as string[];
 
-        if (transfersError) {
-          console.warn(`Error fetching transfers for expense ${req.expense_id}:`, transfersError);
+    const transfersByExpenseId = new Map<string, any[]>();
+    if (expenseIds.length > 0) {
+      const { data: allTransfers, error: transfersError } = await supabaseAdmin
+        .from("expense_transfers")
+        .select(`
+          id,
+          expense_id,
+          amount,
+          to_agent_id,
+          to_agent:profiles!expense_transfers_to_agent_id_fkey(full_name)
+        `)
+        .in("expense_id", expenseIds);
+
+      if (transfersError) {
+        console.warn("Error batch-fetching transfers for pending edit requests:", transfersError);
+      } else {
+        for (const t of allTransfers || []) {
+          const arr = transfersByExpenseId.get(t.expense_id) || [];
+          arr.push(t);
+          transfersByExpenseId.set(t.expense_id, arr);
         }
-        transfers = tData || [];
       }
-
-      requestDataList.push({
-        ...req,
-        original_transfers: transfers,
-      });
     }
+
+    const requestDataList: EditExpenseRequestData[] = (requests || []).map((req: any) => ({
+      ...req,
+      original_transfers: req.expense_id ? transfersByExpenseId.get(req.expense_id) || [] : [],
+    }));
 
     // 4. Fetch all active agents/senioragents for filtering dropdown
     const { data: agents, error: agentsError } = await supabaseAdmin
@@ -955,6 +1054,17 @@ export async function reviewEditRequest(
             success: false,
             error: `يوجد بالفعل تقرير مصاريف مسجل لهذا الموظف في تاريخ (${targetDate}). لا يمكن اعتماد تقريرين لنفس اليوم.`,
           };
+        }
+
+        // Re-validate live custody & active recipients before committing approval
+        const liveCustody = await getAgentCurrentCustody(editReq.agent_id);
+        const approvalValidationErr = await validateExpenseApprovalOnCommit({
+          agentId: editReq.agent_id,
+          resolvedChanges,
+          custodyBeforeReport: liveCustody,
+        });
+        if (approvalValidationErr) {
+          return { success: false, error: approvalValidationErr };
         }
 
         // Insert new record into daily_expenses
@@ -1075,6 +1185,37 @@ export async function reviewEditRequest(
         return { success: false, error: "التغييرات المقترحة فارغة." };
       }
 
+      // Re-validate live custody & active recipients (adding back this report's own prior expenses & transfers)
+      const [{ data: origExpense, error: origExpErr }, { data: origTransfers }, liveCustody] =
+        await Promise.all([
+          supabaseAdmin.from("daily_expenses").select("*").eq("id", resolvedExpenseId).single(),
+          supabaseAdmin.from("expense_transfers").select("amount").eq("expense_id", resolvedExpenseId),
+          getAgentCurrentCustody(editReq.agent_id),
+        ]);
+
+      if (origExpErr || !origExpense) {
+        return { success: false, error: "لم يتم العثور على التقرير المالي الأصلي." };
+      }
+
+      const origSpent =
+        (Number(origExpense.personal_expense) || 0) +
+        sumMarketingFromChanges(
+          origExpense.marketing_expenses,
+          origExpense.marketing_1,
+          origExpense.marketing_2,
+          origExpense.marketing_3
+        ) +
+        (origTransfers || []).reduce((s: number, t: any) => s + (Number(t.amount) || 0), 0);
+
+      const approvalValidationErr = await validateExpenseApprovalOnCommit({
+        agentId: editReq.agent_id,
+        resolvedChanges,
+        custodyBeforeReport: liveCustody + origSpent,
+      });
+      if (approvalValidationErr) {
+        return { success: false, error: approvalValidationErr };
+      }
+
       // Step A: Update the base record inside daily_expenses
       const { error: updateExpenseError } = await supabaseAdmin
         .from("daily_expenses")
@@ -1187,8 +1328,8 @@ export async function reviewEditRequest(
  */
 export async function getSingleEditRequest(requestId: string) {
   try {
-    const user = await getCurrentUser();
-    if (!user) {
+    const viewer = await getAuthenticatedViewer();
+    if (!viewer) {
       return { success: false, error: "غير مصرح بالعملية. الرجاء تسجيل الدخول أولاً." };
     }
 
@@ -1205,6 +1346,11 @@ export async function getSingleEditRequest(requestId: string) {
     if (reqError || !req) {
       console.error("Error fetching single edit request:", reqError);
       return { success: false, error: "فشل العثور على طلب التعديل." };
+    }
+
+    const isReviewer = viewer.role === "admin" || viewer.role === "senioragent";
+    if (!isReviewer && req.agent_id !== viewer.id) {
+      return { success: false, error: "غير مصرح لك بعرض هذا الطلب." };
     }
 
     let transfers: any[] = [];
@@ -1426,17 +1572,49 @@ export async function getAdminFundRequestsPaginated(params: {
 
     const orderCol = (params.actionStartDate || params.actionEndDate) ? "approved_at" : "created_at";
 
-    const { data, count, error } = await query
-      .order(orderCol, { ascending: false, nullsFirst: false })
-      .range((params.page - 1) * params.limit, params.page * params.limit - 1);
+    const hasPhoneFilter = Boolean(params.walletPhoneNumbers && params.walletPhoneNumbers.length > 0);
+    const actionBounds =
+      params.actionStartDate || params.actionEndDate
+        ? getCairoUtcRange(params.actionStartDate, params.actionEndDate)
+        : { startUtc: undefined, endUtc: undefined };
 
-    if (error) throw error;
+    let filteredData: any[] = [];
+    let finalCount = 0;
 
-    let filteredData = data || [];
-    if (params.walletPhoneNumbers && params.walletPhoneNumbers.length > 0) {
-      filteredData = filteredData.filter((req: any) =>
-        req.wallet && params.walletPhoneNumbers!.includes(req.wallet.phone_number)
+    if (hasPhoneFilter) {
+      const allRows = await fetchAllRows<any>(
+        "fund_requests",
+        `
+          *,
+          agent:profiles!fund_requests_agent_id_fkey(id, full_name),
+          wallet:wallets(phone_number),
+          reviewer:profiles!fund_requests_approved_by_fkey(full_name)
+        `,
+        (q) => {
+          let fq = q;
+          if (params.startDate) fq = fq.gte("request_date", params.startDate);
+          if (params.endDate) fq = fq.lte("request_date", params.endDate);
+          if (actionBounds.startUtc) fq = fq.gte("approved_at", actionBounds.startUtc);
+          if (actionBounds.endUtc) fq = fq.lte("approved_at", actionBounds.endUtc);
+          if (params.status && params.status !== "all") fq = fq.eq("status", params.status);
+          if (params.agentIds && params.agentIds.length > 0) fq = fq.in("agent_id", params.agentIds);
+          return fq.order(orderCol, { ascending: false, nullsFirst: false });
+        }
       );
+      const matched = (allRows || []).filter((req: any) =>
+        fundRequestMatchesWalletPhones(req, params.walletPhoneNumbers!)
+      );
+      finalCount = matched.length;
+      const start = (params.page - 1) * params.limit;
+      filteredData = matched.slice(start, start + params.limit);
+    } else {
+      const { data, count, error } = await query
+        .order(orderCol, { ascending: false, nullsFirst: false })
+        .range((params.page - 1) * params.limit, params.page * params.limit - 1);
+
+      if (error) throw error;
+      filteredData = data || [];
+      finalCount = count || 0;
     }
 
     // If filtered status is explicitly non-approved, return 0 for approved transfers summary
@@ -1444,43 +1622,79 @@ export async function getAdminFundRequestsPaginated(params: {
       return {
         success: true,
         data: filteredData,
-        totalCount: count || 0,
+        totalCount: finalCount,
         summary: { totalTransferred: 0, approvedCount: 0, recipients: [] },
       };
     }
 
-    // Calculate aggregate summary for approved requests matching the same filters:
-    let summaryQuery = supabaseAdmin
-      .from("fund_requests")
-      .select(`
+    // Primary path: ultra-fast server-side Postgres RPC (`get_fund_requests_summary`) — 0 rows downloaded
+    const { data: rpcSummary, error: rpcSummaryErr } = await supabaseAdmin.rpc(
+      "get_fund_requests_summary",
+      {
+        p_start_date: params.startDate || null,
+        p_end_date: params.endDate || null,
+        p_action_start_utc: actionBounds.startUtc || null,
+        p_action_end_utc: actionBounds.endUtc || null,
+        p_agent_ids: params.agentIds && params.agentIds.length > 0 ? params.agentIds : null,
+        p_wallet_phones: hasPhoneFilter ? params.walletPhoneNumbers! : null,
+      }
+    );
+
+    if (!rpcSummaryErr && rpcSummary && typeof rpcSummary === "object") {
+      return {
+        success: true,
+        data: filteredData,
+        totalCount: finalCount,
+        summary: {
+          totalTransferred: Number(rpcSummary.totalTransferred) || 0,
+          approvedCount: Number(rpcSummary.approvedCount) || 0,
+          recipients: Array.isArray(rpcSummary.recipients) ? rpcSummary.recipients : [],
+        },
+      };
+    }
+
+    // Fallback path (when RPC has not been applied in Supabase SQL Editor yet): `fetchAllRows` with zero 1,000-row cutoff
+    const rawSummaryRows = await fetchAllRows<any>(
+      "fund_requests",
+      `
         amount_approved,
         agent_id,
+        is_multi_wallet,
+        multi_wallet_data,
+        wallet:wallets(phone_number),
         agent:profiles!fund_requests_agent_id_fkey(full_name)
-      `)
-      .eq("status", "approved");
+      `,
+      (q) => {
+        let sq = q.eq("status", "approved");
+        if (params.startDate) sq = sq.gte("request_date", params.startDate);
+        if (params.endDate) sq = sq.lte("request_date", params.endDate);
+        if (actionBounds.startUtc) sq = sq.gte("approved_at", actionBounds.startUtc);
+        if (actionBounds.endUtc) sq = sq.lte("approved_at", actionBounds.endUtc);
+        if (params.agentIds && params.agentIds.length > 0) sq = sq.in("agent_id", params.agentIds);
+        return sq;
+      }
+    );
 
-    if (params.startDate) {
-      summaryQuery = summaryQuery.gte("request_date", params.startDate);
-    }
-    if (params.endDate) {
-      summaryQuery = summaryQuery.lte("request_date", params.endDate);
-    }
-    if (params.actionStartDate || params.actionEndDate) {
-      const { startUtc, endUtc } = getCairoUtcRange(params.actionStartDate, params.actionEndDate);
-      if (startUtc) summaryQuery = summaryQuery.gte("approved_at", startUtc);
-      if (endUtc) summaryQuery = summaryQuery.lte("approved_at", endUtc);
-    }
-    if (params.agentIds && params.agentIds.length > 0) {
-      summaryQuery = summaryQuery.in("agent_id", params.agentIds);
-    }
-
-    const { data: summaryRows } = await summaryQuery;
+    const summaryRows = hasPhoneFilter
+      ? (rawSummaryRows || []).filter((item: any) =>
+          fundRequestMatchesWalletPhones(item, params.walletPhoneNumbers!)
+        )
+      : rawSummaryRows || [];
 
     let totalTransferred = 0;
     const recipientsMap = new Map<string, { agentId: string; agentName: string; totalAmount: number; count: number }>();
 
-    (summaryRows || []).forEach((item: any) => {
-      const amt = Number(item.amount_approved) || 0;
+    const phoneSet = hasPhoneFilter ? new Set(params.walletPhoneNumbers!) : null;
+    summaryRows.forEach((item: any) => {
+      let amt = Number(item.amount_approved) || 0;
+      if (phoneSet && item.is_multi_wallet && Array.isArray(item.multi_wallet_data)) {
+        const validItems = extractFundRequestWallets(item);
+        if (validItems.length > 0) {
+          amt = validItems
+            .filter((w: any) => w.phone_number && phoneSet.has(w.phone_number))
+            .reduce((sum: number, w: any) => sum + (Number(w.amount_approved) || 0), 0);
+        }
+      }
       totalTransferred += amt;
       const agentId = item.agent_id;
       const agentName = item.agent?.full_name || "موظف";
@@ -1503,10 +1717,10 @@ export async function getAdminFundRequestsPaginated(params: {
     return {
       success: true,
       data: filteredData,
-      totalCount: count || 0,
+      totalCount: finalCount,
       summary: {
         totalTransferred,
-        approvedCount: summaryRows?.length || 0,
+        approvedCount: summaryRows.length,
         recipients,
       },
     };
@@ -1543,8 +1757,13 @@ export async function getFundRequestsLast3DaysStats(): Promise<{
   stats: FundDayStat[];
 }> {
   try {
-    const user = await getCurrentUser();
-    if (!user) return { success: false, error: "غير مصرح بالعملية", stats: [] };
+    const viewer = await getAuthenticatedViewer();
+    if (
+      !viewer ||
+      (viewer.role !== "admin" && viewer.role !== "senioragent" && viewer.role !== "accountant")
+    ) {
+      return { success: false, error: "غير مصرح بالعملية", stats: [] };
+    }
 
     // Function to calculate Egypt date string YYYY-MM-DD for N days ago
     const getEgyptDateStr = (daysAgo: number) => {
@@ -1761,8 +1980,13 @@ export async function getAdminEditRequestsPaginated(params: {
  */
 export async function getAdminWalletsWithBalances() {
   try {
-    const user = await getCurrentUser();
-    if (!user) return { success: false, error: "غير مصرح بالعملية" };
+    const viewer = await getAuthenticatedViewer();
+    if (
+      !viewer ||
+      (viewer.role !== "admin" && viewer.role !== "senioragent" && viewer.role !== "accountant")
+    ) {
+      return { success: false, error: "غير مصرح بالعملية", wallets: [] };
+    }
 
     const { data: wallets, error: walletsError } = await supabaseAdmin
       .from("wallets")
@@ -1866,7 +2090,7 @@ export async function getAgentsCustodyReport(params: {
       walletsQuery.in("agent_id", profileIds),
       fetchAllRows(
         "fund_requests",
-        "agent_id, wallet_id, status, amount_requested, amount_approved, request_date",
+        "agent_id, wallet_id, status, amount_requested, amount_approved, request_date, is_multi_wallet, multi_wallet_data",
         (q) => q.in("agent_id", profileIds)
       ),
       fetchAllRows(
@@ -1951,15 +2175,22 @@ export async function getAgentsCustodyReport(params: {
           return sum + pers + mSum;
         }, 0);
 
-      // Map wallets with current calculated monthly balances
+      // Map wallets with current calculated monthly balances (handles both single & multi-wallet requests)
+      const agentApprovedReqs = matchedRequests.filter(
+        (r) => r.agent_id === p.id && r.status === "approved"
+      );
       const walletsData = agentWallets.map((w) => {
-        const approvedCurrentMonth = matchedRequests
-          .filter((r) => r.wallet_id === w.id && r.status === "approved" && r.request_date >= startOfMonth && r.request_date <= endOfMonth)
-          .reduce((sum, r) => sum + (Number(r.amount_approved) || 0), 0);
+        const approvedCurrentMonth = agentApprovedReqs
+          .filter((r) => r.request_date >= startOfMonth && r.request_date <= endOfMonth)
+          .reduce((sum, r) => sum + getApprovedAmountForWallet(r, w.id), 0);
 
-        const approvedFundsPeriodWallet = matchedRequests
-          .filter((r) => r.wallet_id === w.id && r.status === "approved" && (!params.startDate || r.request_date >= params.startDate) && (!params.endDate || r.request_date <= params.endDate))
-          .reduce((sum, r) => sum + (Number(r.amount_approved) || 0), 0);
+        const approvedFundsPeriodWallet = agentApprovedReqs
+          .filter(
+            (r) =>
+              (!params.startDate || r.request_date >= params.startDate) &&
+              (!params.endDate || r.request_date <= params.endDate)
+          )
+          .reduce((sum, r) => sum + getApprovedAmountForWallet(r, w.id), 0);
 
         totalWalletsCount++;
         if (w.is_active) activeWalletsCount++;
@@ -2028,8 +2259,13 @@ export async function getAdminCustodyTransfersPaginated(params: {
   agentId?: string; // Filter by sender or receiver agent
 }) {
   try {
-    const user = await getCurrentUser();
-    if (!user) return { success: false, error: "غير مصرح بالعملية", data: [], totalCount: 0 };
+    const viewer = await getAuthenticatedViewer();
+    if (
+      !viewer ||
+      (viewer.role !== "admin" && viewer.role !== "senioragent" && viewer.role !== "accountant")
+    ) {
+      return { success: false, error: "غير مصرح بالعملية", data: [], totalCount: 0 };
+    }
 
     let query = supabaseAdmin
       .from("expense_transfers")

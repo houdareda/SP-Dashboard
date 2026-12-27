@@ -9,6 +9,7 @@ import {
   getAgentCustodyTransfersPaginated,
 } from "@/app/actions/operations";
 import { getMarketingSystems } from "@/app/actions/marketingSystems";
+import { filterSystemsForAgent } from "@/lib/systemAssignmentUtils";
 import LogsClient from "./LogsClient";
 
 export const dynamic = "force-dynamic";
@@ -26,24 +27,38 @@ export default async function LogsPage() {
   }
 
   // 2. Fetch logged-in profile details and check roles (agent or senioragent)
-  const { data: profile } = await supabase
+  let profile: any = null;
+  const { data: userProfile, error: profileError } = await supabase
     .from("profiles")
-    .select("role")
+    .select("role, sheet_urls")
     .eq("id", user.id)
     .single();
+
+  if (profileError || !userProfile) {
+    const { data: adminProfile } = await supabaseAdmin
+      .from("profiles")
+      .select("role, sheet_urls")
+      .eq("id", user.id)
+      .single();
+    profile = adminProfile;
+  } else {
+    profile = userProfile;
+  }
 
   if (!profile || (profile.role !== "agent" && profile.role !== "senioragent")) {
     redirect("/dashboard?error=unauthorized");
   }
 
   // 3. Fetch initial paginated data and marketing systems
-  const [fundRes, expenseRes, editRes, transferRes, marketingSystems] = await Promise.all([
+  const [fundRes, expenseRes, editRes, transferRes, allMarketingSystems] = await Promise.all([
     getAgentFundRequestsPaginated({ page: 1, limit: 20 }),
     getAgentDailyExpensesPaginated({ page: 1, limit: 20 }),
     getAgentEditRequestsPaginated({ page: 1, limit: 20 }),
     getAgentCustodyTransfersPaginated({ page: 1, limit: 20 }),
     getMarketingSystems(),
   ]);
+
+  const marketingSystems = filterSystemsForAgent(allMarketingSystems, profile.sheet_urls);
 
   return (
     <LogsClient
@@ -56,6 +71,7 @@ export default async function LogsPage() {
       initialCustodyTransfers={transferRes.success && transferRes.data ? transferRes.data : []}
       initialTransferCount={transferRes.success && transferRes.totalCount !== undefined ? transferRes.totalCount : 0}
       marketingSystems={marketingSystems}
+      allMarketingSystems={allMarketingSystems}
     />
   );
 }

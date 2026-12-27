@@ -1,8 +1,10 @@
 "use server";
 
+import { createClient as createSupabaseJsClient } from "@supabase/supabase-js";
 import { createClient } from "@/lib/supabaseServer";
-import { supabaseAdmin } from "@/lib/supabaseAdmin";
+import { supabaseAdmin, fetchAllRows } from "@/lib/supabaseAdmin";
 import { revalidatePath } from "next/cache";
+import { buildApprovedSumsByWallet, fundRequestMatchesWalletPhones } from "@/lib/fundUtils";
 
 export interface WalletWithBalance {
   id: string;
@@ -79,13 +81,24 @@ async function getCurrentUser() {
 }
 
 /**
- * Verifies the user's password by performing a re-login check
+ * Verifies the user's password using an isolated, stateless Supabase client
+ * so the active browser session cookies are never rotated or overwritten.
  */
 async function verifyUserPassword(email: string, passwordConfirm?: string): Promise<boolean> {
   if (!passwordConfirm) return false;
   try {
-    const supabase = await createClient();
-    const { error } = await supabase.auth.signInWithPassword({
+    const statelessClient = createSupabaseJsClient(
+      process.env.NEXT_PUBLIC_SUPABASE_URL!,
+      process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY!,
+      {
+        auth: {
+          persistSession: false,
+          autoRefreshToken: false,
+          detectSessionInUrl: false,
+        },
+      }
+    );
+    const { error } = await statelessClient.auth.signInWithPassword({
       email,
       password: passwordConfirm,
     });
@@ -277,36 +290,53 @@ export async function submitFundRequest(input: FundRequestInput, passwordConfirm
     const lastDay = new Date(Number(currentMonthStr.substring(0, 4)), Number(currentMonthStr.substring(5, 7)), 0).getDate();
     const endOfMonth = `${currentMonthStr}-${String(lastDay).padStart(2, "0")}`;
 
+    // Fetch all approved requests for this agent in the current month (covers both single & multi-wallet breakdowns)
+    const { data: approvedRequestsThisMonth } = await supabaseAdmin
+      .from("fund_requests")
+      .select("wallet_id, amount_approved, is_multi_wallet, multi_wallet_data")
+      .eq("agent_id", user.id)
+      .eq("status", "approved")
+      .gte("request_date", startOfMonth)
+      .lte("request_date", endOfMonth);
+
+    const approvedByWallet = buildApprovedSumsByWallet(approvedRequestsThisMonth || []);
+
     // Verify active wallets belong to the agent and check 200k balance limit constraint
     if (isMultiWallet && multiWalletData) {
+      const seenWallets = new Set<string>();
       for (const wItem of multiWalletData) {
-        const { data: wDetail, error: wErr } = await supabaseAdmin
-          .from("wallets")
-          .select("id, is_active, start_of_month_balance, phone_number")
-          .eq("id", wItem.walletId)
-          .eq("agent_id", user.id)
-          .single();
+        if (seenWallets.has(wItem.walletId)) {
+          return { success: false, error: `لا يمكن تكرار نفس المحفظة (${wItem.phoneNumber}) في نفس الطلب.` };
+        }
+        seenWallets.add(wItem.walletId);
+      }
 
-        if (wErr || !wDetail) {
+      const requestedIds = multiWalletData.map((w) => w.walletId);
+      const { data: fetchedWallets, error: wErr } = await supabaseAdmin
+        .from("wallets")
+        .select("id, is_active, start_of_month_balance, phone_number")
+        .in("id", requestedIds)
+        .eq("agent_id", user.id);
+
+      if (wErr) {
+        return { success: false, error: "حدث خطأ أثناء التحقق من المحافظ المحددة." };
+      }
+
+      const walletMap = new Map<string, any>((fetchedWallets || []).map((w: any) => [w.id, w]));
+
+      for (const wItem of multiWalletData) {
+        const wDetail = walletMap.get(wItem.walletId);
+        if (!wDetail) {
           return { success: false, error: `المحفظة المحددة (${wItem.phoneNumber}) غير صحيحة أو لا تنتمي إليك.` };
         }
         if (!wDetail.is_active) {
           return { success: false, error: `المحفظة (${wItem.phoneNumber}) غير نشطة حالياً.` };
         }
 
-        // Calculate limit
-        const { data: approvedRequests } = await supabaseAdmin
-          .from("fund_requests")
-          .select("amount_approved")
-          .eq("wallet_id", wItem.walletId)
-          .eq("status", "approved")
-          .gte("request_date", startOfMonth)
-          .lte("request_date", endOfMonth);
-
         const starting = Number(wDetail.start_of_month_balance) || 0;
-        const approvedSum = (approvedRequests || []).reduce((sum, req) => sum + (Number(req.amount_approved) || 0), 0);
+        const approvedSum = approvedByWallet[wItem.walletId] || 0;
         const totalConsumed = starting + approvedSum;
-        const available = 200000 - totalConsumed;
+        const available = Math.max(0, 200000 - totalConsumed);
 
         if (wItem.amount > available) {
           return {
@@ -331,19 +361,10 @@ export async function submitFundRequest(input: FundRequestInput, passwordConfirm
         return { success: false, error: "المحفظة المحددة غير نشطة حالياً." };
       }
 
-      // Calculate limit
-      const { data: approvedRequests } = await supabaseAdmin
-        .from("fund_requests")
-        .select("amount_approved")
-        .eq("wallet_id", walletId)
-        .eq("status", "approved")
-        .gte("request_date", startOfMonth)
-        .lte("request_date", endOfMonth);
-
       const starting = Number(walletDetail.start_of_month_balance) || 0;
-      const approvedSum = (approvedRequests || []).reduce((sum, req) => sum + (Number(req.amount_approved) || 0), 0);
+      const approvedSum = approvedByWallet[walletId] || 0;
       const totalConsumed = starting + approvedSum;
-      const available = 200000 - totalConsumed;
+      const available = Math.max(0, 200000 - totalConsumed);
 
       if (amountRequested > available) {
         return {
@@ -1219,20 +1240,19 @@ export async function getAgentWalletsWithBalances() {
       const lastDay = new Date(Number(year), Number(month), 0).getDate();
       const endOfMonth = `${year}-${month}-${String(lastDay).padStart(2, "0")}`;
 
-      const walletIds = wallets.map((w) => w.id);
       const { data: approvedRequests } = await supabaseAdmin
         .from("fund_requests")
-        .select("wallet_id, amount_approved")
+        .select("wallet_id, amount_approved, is_multi_wallet, multi_wallet_data")
+        .eq("agent_id", user.id)
         .eq("status", "approved")
-        .in("wallet_id", walletIds)
         .gte("request_date", startOfMonth)
         .lte("request_date", endOfMonth);
 
+      const approvedByWallet = buildApprovedSumsByWallet(approvedRequests || []);
+
       walletCalculatedList = wallets.map((w) => {
         const starting = Number(w.start_of_month_balance) || 0;
-        const approvedSum = (approvedRequests || [])
-          .filter((req) => req.wallet_id === w.id)
-          .reduce((sum, req) => sum + (Number(req.amount_approved) || 0), 0);
+        const approvedSum = approvedByWallet[w.id] || 0;
         const calculatedBalance = starting + approvedSum;
         const remainingLimit = Math.max(0, 200000 - calculatedBalance);
 
@@ -1303,20 +1323,28 @@ export async function getAgentFundRequestsPaginated(params: {
       query = query.eq("status", params.status);
     }
 
+    if (params.walletPhoneNumbers && params.walletPhoneNumbers.length > 0) {
+      const { data, error } = await query.order("created_at", { ascending: false });
+      if (error) throw error;
+
+      const matched = (data || []).filter((req: any) =>
+        fundRequestMatchesWalletPhones(req, params.walletPhoneNumbers!)
+      );
+      const start = (params.page - 1) * params.limit;
+      return {
+        success: true,
+        data: matched.slice(start, start + params.limit),
+        totalCount: matched.length,
+      };
+    }
+
     const { data, count, error } = await query
       .order("created_at", { ascending: false })
       .range((params.page - 1) * params.limit, params.page * params.limit - 1);
 
     if (error) throw error;
 
-    let filteredData = data || [];
-    if (params.walletPhoneNumbers && params.walletPhoneNumbers.length > 0) {
-      filteredData = filteredData.filter((req: any) =>
-        req.wallet && params.walletPhoneNumbers!.includes(req.wallet.phone_number)
-      );
-    }
-
-    return { success: true, data: filteredData, totalCount: count || 0 };
+    return { success: true, data: data || [], totalCount: count || 0 };
   } catch (err: any) {
     console.error("getAgentFundRequestsPaginated error:", err);
     return { success: false, error: err.message, data: [], totalCount: 0 };
@@ -1424,55 +1452,77 @@ export async function getAgentEditRequestsPaginated(params: {
 }
 
 /**
- * Fetches the current custody balance for a specific agent
+ * Fetches the current custody balance for a specific agent.
+ * Primary path: ultra-fast server-side Postgres RPC (`get_agent_custody_balance`) — 0 rows downloaded.
+ * Fallback path (if SQL RPC not yet created): parallel `fetchAllRows` with zero 1,000-row cutoff.
  */
 export async function getAgentCurrentCustody(agentId: string): Promise<number> {
   try {
-    // 1. Fetch approved funds (all-time)
-    const { data: approvedFunds } = await supabaseAdmin
-      .from("fund_requests")
-      .select("amount_approved")
-      .eq("agent_id", agentId)
-      .eq("status", "approved");
+    const { data: rpcBalance, error: rpcError } = await supabaseAdmin.rpc(
+      "get_agent_custody_balance",
+      { p_agent_id: agentId }
+    );
 
-    const approvedSum = (approvedFunds || []).reduce((sum, f) => sum + (Number(f.amount_approved) || 0), 0);
+    if (!rpcError && rpcBalance !== null && rpcBalance !== undefined) {
+      return Number(rpcBalance) || 0;
+    }
 
-    // 2. Fetch daily expenses spent (all-time)
-    const { data: expenses } = await supabaseAdmin
-      .from("daily_expenses")
-      .select("personal_expense, marketing_expenses, marketing_1, marketing_2, marketing_3")
-      .eq("agent_id", agentId);
+    // Fallback when RPC function has not been applied in Supabase SQL Editor yet
+    const [approvedFunds, expenses, transfers] = await Promise.all([
+      fetchAllRows<{ amount_approved: number }>(
+        "fund_requests",
+        "amount_approved",
+        (q) => q.eq("agent_id", agentId).eq("status", "approved")
+      ),
+      fetchAllRows<any>(
+        "daily_expenses",
+        "personal_expense, marketing_expenses, marketing_1, marketing_2, marketing_3",
+        (q) => q.eq("agent_id", agentId)
+      ),
+      fetchAllRows<{ amount: number; from_agent_id: string; to_agent_id: string }>(
+        "expense_transfers",
+        "amount, from_agent_id, to_agent_id",
+        (q) => q.or(`from_agent_id.eq.${agentId},to_agent_id.eq.${agentId}`)
+      ),
+    ]);
+
+    const approvedSum = (approvedFunds || []).reduce(
+      (sum, f) => sum + (Number(f.amount_approved) || 0),
+      0
+    );
 
     const expensesSum = (expenses || []).reduce((sum, e) => {
       const p = Number(e.personal_expense) || 0;
       let marketingTotal = 0;
-      if (e.marketing_expenses && typeof e.marketing_expenses === "object" && Object.keys(e.marketing_expenses).length > 0) {
-        marketingTotal = Object.values(e.marketing_expenses).reduce((a: number, b: any) => a + (Number(b) || 0), 0);
+      if (
+        e.marketing_expenses &&
+        typeof e.marketing_expenses === "object" &&
+        Object.keys(e.marketing_expenses).length > 0
+      ) {
+        marketingTotal = Object.values(e.marketing_expenses).reduce(
+          (a: number, b: any) => a + (Number(b) || 0),
+          0
+        );
       } else {
-        marketingTotal = (Number(e.marketing_1) || 0) + (Number(e.marketing_2) || 0) + (Number(e.marketing_3) || 0);
+        marketingTotal =
+          (Number(e.marketing_1) || 0) +
+          (Number(e.marketing_2) || 0) +
+          (Number(e.marketing_3) || 0);
       }
       return sum + p + marketingTotal;
     }, 0);
 
-    // 3. Fetch custody transfers sent and received (all-time)
-    const { data: transfers } = await supabaseAdmin
-      .from("expense_transfers")
-      .select("amount, from_agent_id, to_agent_id")
-      .or(`from_agent_id.eq.${agentId},to_agent_id.eq.${agentId}`);
-
     let sentSum = 0;
     let receivedSum = 0;
 
-    if (transfers) {
-      transfers.forEach((t) => {
-        if (t.from_agent_id === agentId) {
-          sentSum += Number(t.amount) || 0;
-        }
-        if (t.to_agent_id === agentId) {
-          receivedSum += Number(t.amount) || 0;
-        }
-      });
-    }
+    (transfers || []).forEach((t) => {
+      if (t.from_agent_id === agentId) {
+        sentSum += Number(t.amount) || 0;
+      }
+      if (t.to_agent_id === agentId) {
+        receivedSum += Number(t.amount) || 0;
+      }
+    });
 
     return approvedSum + receivedSum - (expensesSum + sentSum);
   } catch (err) {

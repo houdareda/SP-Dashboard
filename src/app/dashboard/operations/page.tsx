@@ -11,6 +11,7 @@ import {
 } from "@/app/actions/operations";
 import { checkWalletVerificationNeeded } from "@/app/actions/wallet";
 import WalletVerificationWrapper from "@/components/WalletVerificationWrapper";
+import { filterSystemsForAgent } from "@/lib/systemAssignmentUtils";
 import OperationsClient from "./OperationsClient";
 
 export const dynamic = "force-dynamic";
@@ -28,10 +29,10 @@ export default async function OperationsPage() {
   }
 
   // Fetch current user's profile details to check role constraints
-  let currentProfile = null;
+  let currentProfile: any = null;
   const { data: userProfile, error: profileError } = await supabase
     .from("profiles")
-    .select("role, full_name")
+    .select("role, full_name, sheet_urls")
     .eq("id", user.id)
     .single();
 
@@ -42,7 +43,7 @@ export default async function OperationsPage() {
     );
     const { data: adminProfile } = await supabaseAdmin
       .from("profiles")
-      .select("role, full_name")
+      .select("role, full_name, sheet_urls")
       .eq("id", user.id)
       .single();
     if (adminProfile) {
@@ -91,7 +92,8 @@ export default async function OperationsPage() {
     .eq("is_active", true)
     .order("order_index", { ascending: true });
 
-  const marketingSystems = systemsData || [];
+  const allMarketingSystems = systemsData || [];
+  const marketingSystems = filterSystemsForAgent(allMarketingSystems, currentProfile.sheet_urls);
 
   return (
     <WalletVerificationWrapper
@@ -104,6 +106,7 @@ export default async function OperationsPage() {
         userFullName={currentProfile.full_name || "مستخدم"}
         currentCustody={currentCustody}
         marketingSystems={marketingSystems}
+        allMarketingSystems={allMarketingSystems}
       />
     </WalletVerificationWrapper>
   );

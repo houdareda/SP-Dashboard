@@ -351,18 +351,25 @@ export default function DashboardClient({
                 <span className="text-sm font-bold text-white font-mono">{metrics.monthlyExpenses.personal.toLocaleString("en-US")}</span>
                 <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[10px] font-semibold border text-blue-400 bg-blue-400/10 border-blue-500/20">مصروف شخصي</span>
               </div>
-              <div className="flex items-center justify-between p-3 rounded-xl bg-white/[0.01] border border-white/[0.03] hover:border-white/[0.08] transition-all">
-                <span className="text-sm font-bold text-white font-mono">{metrics.monthlyExpenses.marketing1.toLocaleString("en-US")}</span>
-                <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[10px] font-semibold border" style={{ color: "rgb(129, 140, 248)", borderColor: "rgba(129, 140, 248, 0.125)", backgroundColor: "rgba(129, 140, 248, 0.063)" }}>ماركتنج 1</span>
-              </div>
-              <div className="flex items-center justify-between p-3 rounded-xl bg-white/[0.01] border border-white/[0.03] hover:border-white/[0.08] transition-all">
-                <span className="text-sm font-bold text-white font-mono">{metrics.monthlyExpenses.marketing2.toLocaleString("en-US")}</span>
-                <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[10px] font-semibold border" style={{ color: "rgb(74, 222, 128)", borderColor: "rgba(74, 222, 128, 0.125)", backgroundColor: "rgba(74, 222, 128, 0.063)" }}>ماركتنج 2</span>
-              </div>
-              <div className="flex items-center justify-between p-3 rounded-xl bg-white/[0.01] border border-white/[0.03] hover:border-white/[0.08] transition-all">
-                <span className="text-sm font-bold text-white font-mono">{metrics.monthlyExpenses.marketing3.toLocaleString("en-US")}</span>
-                <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[10px] font-semibold border" style={{ color: "rgb(192, 132, 252)", borderColor: "rgba(192, 132, 252, 0.125)", backgroundColor: "rgba(192, 132, 252, 0.063)" }}>ماركتنج 3</span>
-              </div>
+              {metrics.monthlyExpenses.marketingSystemsBreakdown && metrics.monthlyExpenses.marketingSystemsBreakdown.length > 0 ? (
+                metrics.monthlyExpenses.marketingSystemsBreakdown.map((sys, idx) => {
+                  const badgeStyles = [
+                    { color: "rgb(129, 140, 248)", borderColor: "rgba(129, 140, 248, 0.15)", backgroundColor: "rgba(129, 140, 248, 0.08)" },
+                    { color: "rgb(74, 222, 128)", borderColor: "rgba(74, 222, 128, 0.15)", backgroundColor: "rgba(74, 222, 128, 0.08)" },
+                    { color: "rgb(192, 132, 252)", borderColor: "rgba(192, 132, 252, 0.15)", backgroundColor: "rgba(192, 132, 252, 0.08)" },
+                    { color: "rgb(251, 191, 36)", borderColor: "rgba(251, 191, 36, 0.15)", backgroundColor: "rgba(251, 191, 36, 0.08)" },
+                    { color: "rgb(34, 211, 238)", borderColor: "rgba(34, 211, 238, 0.15)", backgroundColor: "rgba(34, 211, 238, 0.08)" },
+                    { color: "rgb(244, 114, 182)", borderColor: "rgba(244, 114, 182, 0.15)", backgroundColor: "rgba(244, 114, 182, 0.08)" },
+                  ];
+                  const style = badgeStyles[idx % badgeStyles.length];
+                  return (
+                    <div key={sys.id} className="flex items-center justify-between p-3 rounded-xl bg-white/[0.01] border border-white/[0.03] hover:border-white/[0.08] transition-all">
+                      <span className="text-sm font-bold text-white font-mono">{sys.amount.toLocaleString("en-US")}</span>
+                      <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[10px] font-semibold border" style={style}>{sys.name}</span>
+                    </div>
+                  );
+                })
+              ) : null}
               <div className="flex items-center justify-between p-3 rounded-xl bg-white/[0.01] border border-white/[0.03] hover:border-white/[0.08] transition-all">
                 <span className="text-sm font-bold text-white font-mono">{metrics.monthlyExpenses.transfersSent.toLocaleString("en-US")}</span>
                 <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[10px] font-semibold border text-pink-400 bg-pink-400/10 border-pink-500/20">تحويل عهدة لزميل</span>

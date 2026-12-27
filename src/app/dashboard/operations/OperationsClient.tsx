@@ -43,6 +43,7 @@ interface OperationsClientProps {
   userFullName: string;
   currentCustody: number;
   marketingSystems?: { id: string; name: string; order_index: number }[];
+  allMarketingSystems?: { id: string; name: string; order_index: number }[];
 }
 
 type TabType = "fund-request" | "daily-expenses" | "edit-expenses";
@@ -58,6 +59,7 @@ export default function OperationsClient({
   userFullName,
   currentCustody,
   marketingSystems = [],
+  allMarketingSystems = [],
 }: OperationsClientProps) {
   const router = useRouter();
   const [activeTab, setActiveTab] = useState<TabType>("fund-request");
@@ -533,10 +535,22 @@ export default function OperationsClient({
         setEditPersonalExpense(String(res.report.personalExpense || ""));
 
         const mExp = (res.report as any).marketingExpenses || {};
+        const effectiveAll = allMarketingSystems.length > 0 ? allMarketingSystems : marketingSystems;
+        const allowedSet = new Set(marketingSystems.map((s) => s.id));
         const initialEditM: Record<string, string> = {};
-        marketingSystems.forEach((sys) => {
-          const val = mExp[sys.id] ?? (res.report as any)[`marketing_${sys.order_index}`] ?? (res.report as any)[`marketing${sys.order_index}`];
-          initialEditM[sys.id] = val !== undefined && val !== null ? String(val) : "";
+        effectiveAll.forEach((sys) => {
+          const val =
+            mExp[sys.id] ??
+            (sys.id === "11111111-1111-1111-1111-111111111111"
+              ? (res.report as any).marketing1
+              : sys.id === "22222222-2222-2222-2222-222222222222"
+              ? (res.report as any).marketing2
+              : sys.id === "33333333-3333-3333-3333-333333333333"
+              ? (res.report as any).marketing3
+              : undefined);
+          if (allowedSet.has(sys.id) || Number(val || 0) > 0) {
+            initialEditM[sys.id] = val !== undefined && val !== null ? String(val) : "";
+          }
         });
         setEditMarketingExpenses(initialEditM);
 
@@ -605,9 +619,14 @@ export default function OperationsClient({
         amount: parseFloat(t.amount) || 0,
       }));
 
+    const effectiveAll = allMarketingSystems.length > 0 ? allMarketingSystems : marketingSystems;
+    const allowedSet = new Set(marketingSystems.map((s) => s.id));
     const numEditMarketing: Record<string, number> = {};
-    marketingSystems.forEach((sys) => {
-      numEditMarketing[sys.id] = parseFloat(editMarketingExpenses[sys.id] || "0") || 0;
+    effectiveAll.forEach((sys) => {
+      const parsed = parseFloat(editMarketingExpenses[sys.id] || "0") || 0;
+      if (allowedSet.has(sys.id) || parsed > 0 || editMarketingExpenses[sys.id] !== undefined) {
+        numEditMarketing[sys.id] = parsed;
+      }
     });
 
     startTransition(async () => {
@@ -1799,8 +1818,14 @@ export default function OperationsClient({
                     </div>
                   </div>
 
-                  {/* Dynamic Marketing Systems */}
-                  {marketingSystems.map((sys) => (
+                  {/* Dynamic Marketing Systems (Allowed + any historical non-zero on this report) */}
+                  {(allMarketingSystems.length > 0 ? allMarketingSystems : marketingSystems)
+                    .filter(
+                      (sys) =>
+                        marketingSystems.some((m) => m.id === sys.id) ||
+                        editMarketingExpenses[sys.id] !== undefined
+                    )
+                    .map((sys) => (
                     <div key={sys.id} className="space-y-2 text-right md:col-span-2">
                       <label htmlFor={`edit_marketing_${sys.id}`} className="block text-[13px] font-medium text-brand-dim">
                         {sys.name} المقترحة

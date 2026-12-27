@@ -231,11 +231,9 @@ export default function FundRequestsClient({
     if (req.is_multi_wallet) {
       setApprovedAmount(String(req.amount_requested));
       const initialAmounts: Record<string, string> = {};
-      if (Array.isArray(req.multi_wallet_data)) {
-        req.multi_wallet_data.forEach((item: any) => {
-          initialAmounts[item.wallet_id] = String(item.amount_requested || item.amount);
-        });
-      }
+      extractFundRequestWallets(req).forEach((item: any) => {
+        initialAmounts[item.wallet_id] = String(item.amount_requested ?? item.amount ?? 0);
+      });
       setMultiApprovedAmounts(initialAmounts);
     } else {
       // Cap the initial approved amount to the wallet's remaining limit
@@ -254,7 +252,8 @@ export default function FundRequestsClient({
     }
 
     if (activeModalRequest.is_multi_wallet) {
-      if (!activeModalRequest.multi_wallet_data || !Array.isArray(activeModalRequest.multi_wallet_data)) {
+      const modalWallets = extractFundRequestWallets(activeModalRequest);
+      if (modalWallets.length === 0) {
         showToast("بيانات الطلب المتعدد غير صالحة.", "error");
         return;
       }
@@ -262,7 +261,7 @@ export default function FundRequestsClient({
       const breakdown: Array<{ walletId: string; amountApproved: number }> = [];
       let totalApproved = 0;
 
-      for (const item of activeModalRequest.multi_wallet_data) {
+      for (const item of modalWallets) {
         const valStr = multiApprovedAmounts[item.wallet_id];
         const val = parseFloat(valStr || "0");
         if (isNaN(val) || val < 0) {
@@ -684,42 +683,52 @@ export default function FundRequestsClient({
                                     const isCopied = copiedPhone === item.phone_number;
                                     const subKey = `${req.id}-${item.phone_number}`;
                                     const isSubCopied = copiedTransferId === subKey;
+                                    const wInfo = req.multi_wallet_balances?.[item.wallet_id];
+                                    const reqItemAmt = Number(item.amount_requested || item.amount || 0);
+                                    const isOverLimit = wInfo !== undefined && reqItemAmt > wInfo.remainingLimit;
                                     return (
-                                      <div key={idx} className="flex items-center gap-2 group/copy">
-                                        <span
-                                          onClick={(e) => handleCopyWalletNumber(e, item.phone_number, req.agent?.full_name)}
-                                          className="font-mono cursor-pointer hover:text-brand-accent transition-colors hover:underline underline-offset-4"
-                                          title="اضغط لنسخ الرقم"
-                                        >
-                                          {item.phone_number} {item.esim_number ? `(${item.esim_number})` : ""}
-                                        </span>
-                                        {item.phone_number && (
-                                          <div className="flex items-center gap-1">
-                                            <button
-                                              type="button"
-                                              onClick={(e) => handleCopyWalletNumber(e, item.phone_number, req.agent?.full_name)}
-                                              className={`p-1 rounded-md border transition-all cursor-pointer ${
-                                                isCopied
-                                                  ? "bg-emerald-500/20 border-emerald-500/40 text-emerald-400"
-                                                  : "bg-white/5 hover:bg-white/10 border-white/10 text-white/40 hover:text-white"
-                                              }`}
-                                              title="نسخ الرقم فقط"
-                                            >
-                                              {isCopied ? <Check size={11} className="stroke-[2.5]" /> : <Copy size={11} />}
-                                            </button>
-                                            <button
-                                              type="button"
-                                              onClick={(e) => handleCopyTransferDetails(e, req, { phone_number: item.phone_number, amount: item.amount_requested || item.amount })}
-                                              className={`px-1.5 py-0.5 rounded-md border text-[10px] font-bold transition-all cursor-pointer flex items-center gap-0.5 ${
-                                                isSubCopied
-                                                  ? "bg-emerald-500/20 border-emerald-500/40 text-emerald-400"
-                                                  : "bg-brand-accent/10 hover:bg-brand-accent/20 border-brand-accent/25 text-brand-accent hover:text-white"
-                                              }`}
-                                              title="نسخ بيانات هذه المحفظة والمبلغ فقط"
-                                            >
-                                              {isSubCopied ? <Check size={10} className="stroke-[2.5]" /> : <Copy size={10} />}
-                                              <span>{isSubCopied ? "تم" : "تحويل"}</span>
-                                            </button>
+                                      <div key={idx} className="space-y-0.5">
+                                        <div className="flex items-center gap-2 group/copy">
+                                          <span
+                                            onClick={(e) => handleCopyWalletNumber(e, item.phone_number, req.agent?.full_name)}
+                                            className="font-mono cursor-pointer hover:text-brand-accent transition-colors hover:underline underline-offset-4"
+                                            title="اضغط لنسخ الرقم"
+                                          >
+                                            {item.phone_number} {item.esim_number ? `(${item.esim_number})` : ""}
+                                          </span>
+                                          {item.phone_number && (
+                                            <div className="flex items-center gap-1">
+                                              <button
+                                                type="button"
+                                                onClick={(e) => handleCopyWalletNumber(e, item.phone_number, req.agent?.full_name)}
+                                                className={`p-1 rounded-md border transition-all cursor-pointer ${
+                                                  isCopied
+                                                    ? "bg-emerald-500/20 border-emerald-500/40 text-emerald-400"
+                                                    : "bg-white/5 hover:bg-white/10 border-white/10 text-white/40 hover:text-white"
+                                                }`}
+                                                title="نسخ الرقم فقط"
+                                              >
+                                                {isCopied ? <Check size={11} className="stroke-[2.5]" /> : <Copy size={11} />}
+                                              </button>
+                                              <button
+                                                type="button"
+                                                onClick={(e) => handleCopyTransferDetails(e, req, { phone_number: item.phone_number, amount: item.amount_requested || item.amount })}
+                                                className={`px-1.5 py-0.5 rounded-md border text-[10px] font-bold transition-all cursor-pointer flex items-center gap-0.5 ${
+                                                  isSubCopied
+                                                    ? "bg-emerald-500/20 border-emerald-500/40 text-emerald-400"
+                                                    : "bg-brand-accent/10 hover:bg-brand-accent/20 border-brand-accent/25 text-brand-accent hover:text-white"
+                                                }`}
+                                                title="نسخ بيانات هذه المحفظة والمبلغ فقط"
+                                              >
+                                                {isSubCopied ? <Check size={10} className="stroke-[2.5]" /> : <Copy size={10} />}
+                                                <span>{isSubCopied ? "تم" : "تحويل"}</span>
+                                              </button>
+                                            </div>
+                                          )}
+                                        </div>
+                                        {wInfo && (
+                                          <div className={`text-[10px] font-cairo font-normal ${isOverLimit ? "text-red-400 font-semibold" : "text-brand-dim"}`}>
+                                            الرصيد: {wInfo.balance.toLocaleString("en-US")} | المتبقي: {wInfo.remainingLimit.toLocaleString("en-US")} ج.م
                                           </div>
                                         )}
                                       </div>
@@ -1160,8 +1169,22 @@ export default function FundRequestsClient({
                 <div className="space-y-3 p-4 bg-[#070814]/40 border border-brand-border/45 rounded-xl">
                   <p className="text-xs font-bold text-white mb-1 font-cairo">المبلغ المعتمد لكل رقم:</p>
                   <div className="space-y-3.5 max-h-56 overflow-y-auto pr-1 custom-scrollbar">
-                    {activeModalRequest.multi_wallet_data.map((item: any, idx: number) => (
-                      <div key={idx} className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs bg-[#070814]/60 p-3 rounded-lg border border-brand-border/20">
+                    {extractFundRequestWallets(activeModalRequest).map((item: any, idx: number) => {
+                      const wInfo = activeModalRequest.multi_wallet_balances?.[item.wallet_id];
+                      const currentBal = wInfo?.balance ?? 0;
+                      const remLimit = wInfo?.remainingLimit ?? 200000;
+                      const enteredVal = parseFloat(multiApprovedAmounts[item.wallet_id] || "0") || 0;
+                      const isItemExceeding = wInfo !== undefined && enteredVal > remLimit;
+
+                      return (
+                      <div
+                        key={idx}
+                        className={`flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs bg-[#070814]/60 p-3 rounded-lg border transition-colors ${
+                          isItemExceeding
+                            ? "border-red-500/50 bg-red-500/[0.04]"
+                            : "border-brand-border/20"
+                        }`}
+                      >
                         <div className="text-right space-y-0.5 font-cairo">
                           <div className="flex items-center gap-2 group/modalcopy">
                             <span
@@ -1193,9 +1216,37 @@ export default function FundRequestsClient({
                           {item.esim_number && (
                             <div className="text-[10px] text-brand-dim">الشريحة: {item.esim_number}</div>
                           )}
-                          <div className="text-[10px] text-brand-accent">المطلوب: {Number(item.amount_requested || item.amount).toLocaleString("en-US")} ج.م</div>
+                          <div className="text-[10px] text-brand-accent">
+                            المطلوب: {Number(item.amount_requested || item.amount).toLocaleString("en-US")} ج.م
+                          </div>
+                          {wInfo && (
+                            <div className="text-[10px] text-brand-dim pt-0.5">
+                              الرصيد الحالي:{" "}
+                              <span className="font-inter font-bold text-white/90">
+                                {currentBal.toLocaleString("en-US")}
+                              </span>{" "}
+                              ج.م | المتبقي من الحد:{" "}
+                              <span
+                                className={`font-inter font-bold ${
+                                  isItemExceeding ? "text-red-400" : "text-emerald-400"
+                                }`}
+                              >
+                                {remLimit.toLocaleString("en-US")}
+                              </span>{" "}
+                              ج.م
+                            </div>
+                          )}
+                          {isItemExceeding && (
+                            <div className="text-[10px] text-red-400 font-bold flex items-center gap-1 pt-0.5">
+                              <AlertTriangle size={11} className="shrink-0" />
+                              <span>
+                                المبلغ يتجاوز الحد المتبقي للمحفظة بمقدار{" "}
+                                {(enteredVal - remLimit).toLocaleString("en-US")} ج.م
+                              </span>
+                            </div>
+                          )}
                         </div>
-                        <div className="relative w-full sm:w-36">
+                        <div className="relative w-full sm:w-36 shrink-0">
                           <input
                             type="number"
                             step="0.01"
@@ -1209,20 +1260,25 @@ export default function FundRequestsClient({
 
                               // Update total amount display
                               let total = 0;
-                              activeModalRequest.multi_wallet_data.forEach((w: any) => {
+                              extractFundRequestWallets(activeModalRequest).forEach((w: any) => {
                                 const val = parseFloat(w.wallet_id === item.wallet_id ? e.target.value : (newAmounts[w.wallet_id] || "0"));
                                 if (!isNaN(val)) total += val;
                               });
                               setApprovedAmount(String(total));
                             }}
-                            className="w-full bg-[#05060f] border border-brand-border/80 rounded-lg pl-3 pr-8 py-2 text-xs text-white focus:outline-none focus:border-brand-accent text-left dir-ltr font-inter"
+                            className={`w-full bg-[#05060f] border rounded-lg pl-3 pr-8 py-2 text-xs text-white focus:outline-none text-left dir-ltr font-inter ${
+                              isItemExceeding
+                                ? "border-red-500/70 focus:border-red-400"
+                                : "border-brand-border/80 focus:border-brand-accent"
+                            }`}
                           />
                           <span className="absolute right-2 top-1/2 -translate-y-1/2 text-white/30 font-bold text-[10px] font-inter">
                             $
                           </span>
                         </div>
                       </div>
-                    ))}
+                      );
+                    })}
                   </div>
                 </div>
               )}

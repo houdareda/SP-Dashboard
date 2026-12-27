@@ -2,6 +2,7 @@ import { redirect } from "next/navigation";
 import { createClient } from "@/lib/supabaseServer";
 import { supabaseAdmin } from "@/lib/supabaseAdmin";
 import DashboardShell from "@/components/DashboardShell";
+import { extractCleanSheetUrls, filterSystemsForAgent } from "@/lib/systemAssignmentUtils";
 
 export default async function DashboardLayout({
   children,
@@ -55,7 +56,12 @@ export default async function DashboardLayout({
     .eq("is_active", true)
     .order("order_index", { ascending: true });
 
-  const marketingSystems = systemsData || [];
+  const allSystems = systemsData || [];
+  const marketingSystems =
+    profile.role === "agent" || profile.role === "senioragent"
+      ? filterSystemsForAgent(allSystems, profile.sheet_urls)
+      : allSystems;
+  const cleanSheetUrls = extractCleanSheetUrls(profile.sheet_urls);
 
   return (
     <DashboardShell
@@ -68,7 +74,7 @@ export default async function DashboardLayout({
       sys3Url={profile.sys3_url || undefined}
       sys4Url={profile.sys4_url || undefined}
       marketingSystems={marketingSystems}
-      sheetUrls={profile.sheet_urls || {}}
+      sheetUrls={cleanSheetUrls}
     >
       {children}
     </DashboardShell>

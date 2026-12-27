@@ -8,6 +8,11 @@ import {
   toggleEmployeeStatus,
 } from "@/app/actions/employee";
 import {
+  extractAllowedSystemIds,
+  extractCleanSheetUrls,
+  mergeSheetUrlsWithAllowedSystems,
+} from "@/lib/systemAssignmentUtils";
+import {
   Users,
   UserPlus,
   Pencil,
@@ -36,7 +41,7 @@ interface Profile {
   email?: string;
   full_name: string;
   role: string;
-  sheet_urls?: Record<string, string> | null;
+  sheet_urls?: Record<string, any> | null;
   sys1_url?: string | null;
   sys2_url?: string | null;
   sys3_url?: string | null;
@@ -100,6 +105,7 @@ export default function AgentsClient({
   const [fullName, setFullName] = useState("");
   const [role, setRole] = useState("agent");
   const [sheetUrls, setSheetUrls] = useState<Record<string, string>>({});
+  const [allowedSystemIds, setAllowedSystemIds] = useState<string[]>([]);
   const [sys1Url, setSys1Url] = useState("");
   const [sys2Url, setSys2Url] = useState("");
   const [sys3Url, setSys3Url] = useState("");
@@ -109,6 +115,7 @@ export default function AgentsClient({
   React.useEffect(() => {
     if (role !== "agent" && role !== "senioragent") {
       setSheetUrls({});
+      setAllowedSystemIds([]);
       setSys1Url("");
       setSys2Url("");
       setSys3Url("");
@@ -197,6 +204,7 @@ export default function AgentsClient({
     setFullName("");
     setRole("agent");
     setSheetUrls({});
+    setAllowedSystemIds(marketingSystems.map((s) => s.id));
     setSys1Url("");
     setSys2Url("");
     setSys3Url("");
@@ -214,7 +222,7 @@ export default function AgentsClient({
     setFullName(profile.full_name);
     setRole(profile.role);
 
-    const initialSheets: Record<string, string> = { ...(profile.sheet_urls || {}) };
+    const initialSheets: Record<string, string> = extractCleanSheetUrls(profile.sheet_urls);
     marketingSystems.forEach((sys) => {
       if (!initialSheets[sys.id]) {
         const legacyVal = (profile as any)[`sys${sys.order_index}_url`];
@@ -222,6 +230,9 @@ export default function AgentsClient({
       }
     });
     setSheetUrls(initialSheets);
+
+    const explicitAllowed = extractAllowedSystemIds(profile.sheet_urls);
+    setAllowedSystemIds(explicitAllowed !== null ? explicitAllowed : marketingSystems.map((s) => s.id));
 
     setSys1Url(profile.sys1_url || "");
     setSys2Url(profile.sys2_url || "");
@@ -254,6 +265,7 @@ export default function AgentsClient({
           fullName,
           role,
           sheetUrls,
+          allowedSystemIds: role === "agent" || role === "senioragent" ? allowedSystemIds : undefined,
           sys1Url,
           sys2Url,
           sys3Url,
@@ -270,7 +282,11 @@ export default function AgentsClient({
             email: email,
             full_name: fullName,
             role: role,
-            sheet_urls: sheetUrls,
+            sheet_urls: mergeSheetUrlsWithAllowedSystems(
+              null,
+              sheetUrls,
+              role === "agent" || role === "senioragent" ? allowedSystemIds : undefined
+            ),
             sys1_url: sys1Url || null,
             sys2_url: sys2Url || null,
             sys3_url: sys3Url || null,
@@ -290,6 +306,7 @@ export default function AgentsClient({
           fullName,
           role,
           sheetUrls,
+          allowedSystemIds: role === "agent" || role === "senioragent" ? allowedSystemIds : undefined,
           sys1Url,
           sys2Url,
           sys3Url,
@@ -309,7 +326,11 @@ export default function AgentsClient({
                     ...p,
                     full_name: fullName,
                     role,
-                    sheet_urls: sheetUrls,
+                    sheet_urls: mergeSheetUrlsWithAllowedSystems(
+                      p.sheet_urls,
+                      sheetUrls,
+                      role === "agent" || role === "senioragent" ? allowedSystemIds : undefined
+                    ),
                     sys1_url: sys1Url || null,
                     sys2_url: sys2Url || null,
                     sys3_url: sys3Url || null,
@@ -1190,16 +1211,80 @@ export default function AgentsClient({
                 </div>
               </div>
 
-              {/* Sheet Links Title */}
+              {/* Allowed Systems & Sheet Links */}
               {(role === "agent" || role === "senioragent") && (
-                <div className="border-t border-brand-border/40 pt-6 mt-2 text-right animate-fade-in">
-                  <h4 className="text-sm md:text-base font-bold text-brand-accent mb-5">
-                    روابط الشيتات الخاصة بالموظف (Google Sheets)
-                  </h4>
+                <div className="border-t border-brand-border/40 pt-6 mt-2 text-right animate-fade-in space-y-6">
+                  {/* Allowed Marketing Systems Selection */}
+                  <div>
+                    <div className="flex items-center justify-between mb-3">
+                      <h4 className="text-sm md:text-base font-bold text-brand-accent">
+                        أنظمة التسويق المفتوحة للموظف ({allowedSystemIds.length}/{marketingSystems.length})
+                      </h4>
+                      <div className="flex items-center gap-2">
+                        <button
+                          type="button"
+                          onClick={() => setAllowedSystemIds(marketingSystems.map((s) => s.id))}
+                          className="text-[11px] font-bold text-emerald-400 hover:underline cursor-pointer"
+                        >
+                          تحديد الكل
+                        </button>
+                        <span className="text-brand-dim/40">|</span>
+                        <button
+                          type="button"
+                          onClick={() => setAllowedSystemIds([])}
+                          className="text-[11px] font-bold text-red-400 hover:underline cursor-pointer"
+                        >
+                          إلغاء الكل
+                        </button>
+                      </div>
+                    </div>
+                    <div className="grid grid-cols-2 sm:grid-cols-3 gap-2.5">
+                      {marketingSystems.map((sys) => {
+                        const isChecked = allowedSystemIds.includes(sys.id);
+                        return (
+                          <button
+                            key={sys.id}
+                            type="button"
+                            disabled={isPending}
+                            onClick={() =>
+                              setAllowedSystemIds((prev) =>
+                                prev.includes(sys.id)
+                                  ? prev.filter((id) => id !== sys.id)
+                                  : [...prev, sys.id]
+                              )
+                            }
+                            className={`flex items-center justify-between gap-2 px-3 py-2.5 rounded-xl border text-xs font-bold transition-all cursor-pointer ${
+                              isChecked
+                                ? "bg-emerald-500/15 border-emerald-500/40 text-white"
+                                : "bg-[#070814] border-brand-border/50 text-brand-dim/60 hover:text-white"
+                            }`}
+                          >
+                            <span className="truncate">{sys.name}</span>
+                            <span
+                              className={`w-4 h-4 rounded flex items-center justify-center shrink-0 border ${
+                                isChecked
+                                  ? "bg-emerald-500 border-emerald-400 text-white"
+                                  : "border-brand-border/60 bg-white/5"
+                              }`}
+                            >
+                              {isChecked && <Check size={11} className="stroke-[3]" />}
+                            </span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+
+                  <div>
+                    <h4 className="text-sm md:text-base font-bold text-brand-accent mb-5">
+                      روابط الشيتات الخاصة بالموظف (Google Sheets)
+                    </h4>
 
                   {/* Link inputs */}
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-x-6 gap-y-5">
-                    {marketingSystems.map((sys) => (
+                    {marketingSystems
+                      .filter((sys) => allowedSystemIds.includes(sys.id))
+                      .map((sys) => (
                       <div key={sys.id} className="space-y-2">
                         <label className="block text-xs md:text-sm font-semibold text-white/80">
                           رابط شيت {sys.name}
@@ -1226,6 +1311,7 @@ export default function AgentsClient({
                         />
                       </div>
                     ))}
+                  </div>
                   </div>
                 </div>
               )}

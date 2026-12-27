@@ -162,6 +162,12 @@ export default function Sidebar({
       allowedRoles: ["admin"],
     },
     {
+      name: "تخصيص أنظمة الموظفين",
+      path: "/dashboard/management/agent-systems",
+      icon: Layers,
+      allowedRoles: ["admin", "senioragent"],
+    },
+    {
       name: "إدارة المحافظ",
       path: "/dashboard/wallets",
       icon: Wallet,

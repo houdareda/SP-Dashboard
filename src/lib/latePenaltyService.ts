@@ -17,6 +17,7 @@ export interface LateCheckResult {
   newPenalties?: number;
   emailsSent?: number;
   emailsFailed?: number;
+  cleanedNotifications?: number;
 }
 
 /**
@@ -167,11 +168,31 @@ export async function runLateExpenseCheck(now: Date = new Date()): Promise<LateC
     }
   }
 
+  // 5. Auto-clean read notifications older than 30 days so the notifications table stays lean
+  let cleanedNotifications = 0;
+  try {
+    const cutoffIso = new Date(now.getTime() - 30 * 24 * 60 * 60 * 1000).toISOString();
+    const { count: deletedCount, error: cleanErr } = await supabaseAdmin
+      .from("notifications")
+      .delete({ count: "exact" })
+      .eq("is_read", true)
+      .lt("created_at", cutoffIso);
+
+    if (cleanErr) {
+      console.error("late check: notifications cleanup error", cleanErr.message);
+    } else {
+      cleanedNotifications = deletedCount || 0;
+    }
+  } catch (cleanEx) {
+    console.error("late check: notifications cleanup exception", cleanEx);
+  }
+
   return {
     targetDate,
     checkedAgents: (agents || []).length,
     newPenalties,
     emailsSent,
     emailsFailed,
+    cleanedNotifications,
   };
 }

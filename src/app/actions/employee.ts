@@ -2,6 +2,7 @@
 
 import { createClient } from "@/lib/supabaseServer";
 import { supabaseAdmin } from "@/lib/supabaseAdmin";
+import { mergeSheetUrlsWithAllowedSystems } from "@/lib/systemAssignmentUtils";
 
 export interface EmployeeData {
   email: string;
@@ -13,16 +14,28 @@ export interface EmployeeData {
   sys3Url?: string;
   sys4Url?: string;
   sheetUrls?: Record<string, string>;
+  allowedSystemIds?: string[];
 }
 
 /**
- * Gets the current logged-in user on the server side
+ * Verifies the current logged-in user is an active Admin on the server side
  */
-async function getCurrentUser() {
+async function requireAdminUser() {
   const supabase = await createClient();
   const {
     data: { user },
   } = await supabase.auth.getUser();
+  if (!user) return null;
+
+  const { data: profile } = await supabaseAdmin
+    .from("profiles")
+    .select("id, role, is_active")
+    .eq("id", user.id)
+    .single();
+
+  if (!profile || profile.is_active === false || profile.role !== "admin") {
+    return null;
+  }
   return user;
 }
 
@@ -31,9 +44,9 @@ async function getCurrentUser() {
  */
 export async function addEmployee(data: EmployeeData) {
   try {
-    const adminUser = await getCurrentUser();
+    const adminUser = await requireAdminUser();
     if (!adminUser) {
-      return { success: false, error: "غير مصرح بالعملية. الرجاء تسجيل الدخول أولاً." };
+      return { success: false, error: "غير مصرح بالعملية. هذه الصلاحية لمدير النظام فقط." };
     }
 
     // 1. Create the Auth User in Supabase
@@ -52,11 +65,16 @@ export async function addEmployee(data: EmployeeData) {
 
     const newUserId = authData.user.id;
 
-    // Prepare sheet URLs
-    const finalSheetUrls = data.sheetUrls || {};
-    const s1 = finalSheetUrls['11111111-1111-1111-1111-111111111111'] || data.sys1Url || null;
-    const s2 = finalSheetUrls['22222222-2222-2222-2222-222222222222'] || data.sys2Url || null;
-    const s3 = finalSheetUrls['33333333-3333-3333-3333-333333333333'] || data.sys3Url || null;
+    // Prepare sheet URLs & allowed marketing systems
+    const cleanInputUrls = data.sheetUrls || {};
+    const finalSheetUrls = mergeSheetUrlsWithAllowedSystems(
+      null,
+      cleanInputUrls,
+      data.role === "agent" || data.role === "senioragent" ? data.allowedSystemIds : undefined
+    );
+    const s1 = cleanInputUrls['11111111-1111-1111-1111-111111111111'] || data.sys1Url || null;
+    const s2 = cleanInputUrls['22222222-2222-2222-2222-222222222222'] || data.sys2Url || null;
+    const s3 = cleanInputUrls['33333333-3333-3333-3333-333333333333'] || data.sys3Url || null;
     const s4 = data.sys4Url || null;
 
     // 2. Insert user profile into public.profiles
@@ -98,15 +116,15 @@ export async function updateEmployee(
   data: Partial<EmployeeData> & { password?: string }
 ) {
   try {
-    const adminUser = await getCurrentUser();
+    const adminUser = await requireAdminUser();
     if (!adminUser) {
-      return { success: false, error: "غير مصرح بالعملية. الرجاء تسجيل الدخول أولاً." };
+      return { success: false, error: "غير مصرح بالعملية. هذه الصلاحية لمدير النظام فقط." };
     }
 
-    // Fetch the current profile to validate role constraints
+    // Fetch the current profile to validate role constraints and preserve sheet_urls metadata
     const { data: currentProfile, error: fetchError } = await supabaseAdmin
       .from("profiles")
-      .select("role")
+      .select("role, sheet_urls")
       .eq("id", id)
       .single();
 
@@ -140,16 +158,22 @@ export async function updateEmployee(
     const updateData: any = {};
     if (data.fullName !== undefined) updateData.full_name = data.fullName;
     if (data.role !== undefined) updateData.role = updatedRole;
-    if (data.sheetUrls !== undefined) {
-      updateData.sheet_urls = data.sheetUrls;
-      if (data.sheetUrls['11111111-1111-1111-1111-111111111111'] !== undefined) {
-        updateData.sys1_url = data.sheetUrls['11111111-1111-1111-1111-111111111111'] || null;
-      }
-      if (data.sheetUrls['22222222-2222-2222-2222-222222222222'] !== undefined) {
-        updateData.sys2_url = data.sheetUrls['22222222-2222-2222-2222-222222222222'] || null;
-      }
-      if (data.sheetUrls['33333333-3333-3333-3333-333333333333'] !== undefined) {
-        updateData.sys3_url = data.sheetUrls['33333333-3333-3333-3333-333333333333'] || null;
+    if (data.sheetUrls !== undefined || data.allowedSystemIds !== undefined) {
+      updateData.sheet_urls = mergeSheetUrlsWithAllowedSystems(
+        currentProfile.sheet_urls,
+        data.sheetUrls,
+        data.allowedSystemIds
+      );
+      if (data.sheetUrls) {
+        if (data.sheetUrls['11111111-1111-1111-1111-111111111111'] !== undefined) {
+          updateData.sys1_url = data.sheetUrls['11111111-1111-1111-1111-111111111111'] || null;
+        }
+        if (data.sheetUrls['22222222-2222-2222-2222-222222222222'] !== undefined) {
+          updateData.sys2_url = data.sheetUrls['22222222-2222-2222-2222-222222222222'] || null;
+        }
+        if (data.sheetUrls['33333333-3333-3333-3333-333333333333'] !== undefined) {
+          updateData.sys3_url = data.sheetUrls['33333333-3333-3333-3333-333333333333'] || null;
+        }
       }
     }
     if (data.sys1Url !== undefined) updateData.sys1_url = data.sys1Url || null;
@@ -197,9 +221,23 @@ export async function updateEmployee(
  */
 export async function toggleEmployeeStatus(id: string, isActive: boolean) {
   try {
-    const adminUser = await getCurrentUser();
+    const adminUser = await requireAdminUser();
     if (!adminUser) {
-      return { success: false, error: "غير مصرح بالعملية. الرجاء تسجيل الدخول أولاً." };
+      return { success: false, error: "غير مصرح بالعملية. هذه الصلاحية لمدير النظام فقط." };
+    }
+
+    const { data: targetProfile } = await supabaseAdmin
+      .from("profiles")
+      .select("role")
+      .eq("id", id)
+      .single();
+
+    if (!targetProfile) {
+      return { success: false, error: "لم يتم العثور على حساب الموظف." };
+    }
+
+    if (targetProfile.role === "admin" && !isActive) {
+      return { success: false, error: "لا يمكن إيقاف حساب مدير النظام." };
     }
 
     const { error: updateError } = await supabaseAdmin

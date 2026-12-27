@@ -2,6 +2,8 @@
 
 import { createClient } from "@/lib/supabaseServer";
 import { supabaseAdmin, fetchAllRows } from "@/lib/supabaseAdmin";
+import { buildApprovedSumsByWallet } from "@/lib/fundUtils";
+import { filterSystemsForAgent } from "@/lib/systemAssignmentUtils";
 
 export interface DashboardOverviewData {
   success: boolean;
@@ -110,10 +112,10 @@ export async function getDashboardOverview(params: {
       };
     }
 
-    // 1. Fetch current profile role
+    // 1. Fetch current profile role & sheet_urls
     const { data: profile, error: profileErr } = await supabaseAdmin
       .from("profiles")
-      .select("full_name, role")
+      .select("full_name, role, sheet_urls")
       .eq("id", user.id)
       .single();
 
@@ -237,7 +239,7 @@ export async function getDashboardOverview(params: {
       ),
       fetchAllRows(
         "fund_requests",
-        "wallet_id, status, amount_requested, amount_approved, request_date",
+        "wallet_id, status, amount_requested, amount_approved, request_date, is_multi_wallet, multi_wallet_data",
         (q) => q.in("agent_id", targetAgentIds)
       ),
       walletsQuery,
@@ -290,17 +292,17 @@ export async function getDashboardOverview(params: {
     let totalCashInWallets = 0;
 
     if (wallets && wallets.length > 0 && currYear && currMonth) {
+      const approvedCurrentMonthReqs = (fundRequestsAllTime || []).filter(
+        (req) =>
+          req.status === "approved" &&
+          req.request_date >= startOfMonth &&
+          req.request_date <= endOfMonth
+      );
+      const approvedByWallet = buildApprovedSumsByWallet(approvedCurrentMonthReqs);
+
       walletCalculatedList = wallets.map((w) => {
         const starting = Number(w.start_of_month_balance) || 0;
-        const approvedSum = (fundRequestsAllTime || [])
-          .filter(
-            (req) =>
-              req.wallet_id === w.id &&
-              req.status === "approved" &&
-              req.request_date >= startOfMonth &&
-              req.request_date <= endOfMonth
-          )
-          .reduce((sum, req) => sum + (Number(req.amount_approved) || 0), 0);
+        const approvedSum = approvedByWallet[w.id] || 0;
         const currentBalance = starting + approvedSum;
         totalCashInWallets += currentBalance;
 
@@ -343,6 +345,26 @@ export async function getDashboardOverview(params: {
     const transfersSentSum = sentTransfersCurrentMonth.reduce((sum, t) => sum + (Number(t.amount) || 0), 0);
     const monthlyExpensesTotal = personalSum + totalMarketingMonthSum + transfersSentSum;
 
+    // Determine visible marketing systems for single-agent views (agent, senioragent myOnly, or single filtered agent)
+    let visibleMarketingSystems = marketingSystems;
+    if (targetAgentIds.length === 1) {
+      let targetSheetUrls = profile.sheet_urls;
+      if (targetAgentIds[0] !== user.id) {
+        const { data: singleTargetProf } = await supabaseAdmin
+          .from("profiles")
+          .select("sheet_urls")
+          .eq("id", targetAgentIds[0])
+          .maybeSingle();
+        targetSheetUrls = singleTargetProf?.sheet_urls;
+      }
+      const allowedForTarget = new Set(
+        filterSystemsForAgent(marketingSystems, targetSheetUrls).map((s) => s.id)
+      );
+      visibleMarketingSystems = marketingSystems.filter(
+        (s) => allowedForTarget.has(s.id) || (systemSums[s.id] || 0) > 0
+      );
+    }
+
     // --- CALCULATE CUSTODY METRICS (All-Time) ---
     const custodyTotalReceived = approvedFundsSum + receivedCustodySum;
     const custodyTotalSpent = expensesTotalSum + sentCustodySum;
@@ -380,7 +402,7 @@ export async function getDashboardOverview(params: {
     const totalDistributionSum = monthlyExpensesTotal || 1; // avoid divide by zero
     const categoriesBreakdown = [
       { category: "personal", name: "مصروف شخصي", amount: personalSum, color: "#3b82f6" },
-      ...marketingSystems.map((sys, idx) => ({
+      ...visibleMarketingSystems.map((sys, idx) => ({
         category: `marketing_${sys.id}`,
         name: sys.name,
         amount: systemSums[sys.id] || 0,
@@ -416,7 +438,7 @@ export async function getDashboardOverview(params: {
           marketing1: marketing1Sum,
           marketing2: marketing2Sum,
           marketing3: marketing3Sum,
-          marketingSystemsBreakdown: marketingSystems.map((s) => ({
+          marketingSystemsBreakdown: visibleMarketingSystems.map((s) => ({
             id: s.id,
             name: s.name,
             amount: systemSums[s.id] || 0,

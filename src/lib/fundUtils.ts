@@ -26,9 +26,89 @@ export function extractFundRequestEditHistory(multiWalletData: any): FundRequest
   return [];
 }
 
-export function extractFundRequestWallets(req: { is_multi_wallet?: boolean; multi_wallet_data?: any }): any[] {
+export function extractFundRequestWallets(req: { is_multi_wallet?: boolean | null; multi_wallet_data?: any }): any[] {
   if (!req?.is_multi_wallet || !Array.isArray(req.multi_wallet_data)) return [];
   return req.multi_wallet_data.filter((item: any) => item && !item.__audit);
+}
+
+/**
+ * Returns the approved amount attributed specifically to `walletId` from a fund_requests row,
+ * properly handling both single-wallet and multi-wallet requests (while ignoring `__audit` items).
+ */
+export function getApprovedAmountForWallet(
+  req: {
+    wallet_id?: string | null;
+    amount_approved?: number | string | null;
+    is_multi_wallet?: boolean | null;
+    multi_wallet_data?: any;
+  },
+  walletId: string
+): number {
+  if (!req || !walletId) return 0;
+  if (req.is_multi_wallet && Array.isArray(req.multi_wallet_data)) {
+    const items = extractFundRequestWallets(req);
+    if (items.length > 0) {
+      return items
+        .filter((item: any) => item.wallet_id === walletId)
+        .reduce((sum: number, item: any) => sum + (Number(item.amount_approved) || 0), 0);
+    }
+  }
+  return req.wallet_id === walletId ? Number(req.amount_approved) || 0 : 0;
+}
+
+/**
+ * Aggregates total approved amounts keyed by `wallet_id` across a list of approved fund_requests,
+ * distributing multi-wallet requests accurately across each wallet in `multi_wallet_data`.
+ */
+export function buildApprovedSumsByWallet(
+  requests: Array<{
+    wallet_id?: string | null;
+    amount_approved?: number | string | null;
+    is_multi_wallet?: boolean | null;
+    multi_wallet_data?: any;
+  }>
+): Record<string, number> {
+  const sums: Record<string, number> = {};
+  for (const req of requests || []) {
+    if (req.is_multi_wallet && Array.isArray(req.multi_wallet_data)) {
+      const items = extractFundRequestWallets(req);
+      if (items.length > 0) {
+        for (const item of items) {
+          if (item.wallet_id) {
+            sums[item.wallet_id] = (sums[item.wallet_id] || 0) + (Number(item.amount_approved) || 0);
+          }
+        }
+        continue;
+      }
+    }
+    if (req.wallet_id) {
+      sums[req.wallet_id] = (sums[req.wallet_id] || 0) + (Number(req.amount_approved) || 0);
+    }
+  }
+  return sums;
+}
+
+/**
+ * Checks whether a fund_requests row involves any of the specified wallet phone numbers
+ * (either via the primary `wallet.phone_number` or inside `multi_wallet_data`).
+ */
+export function fundRequestMatchesWalletPhones(
+  req: {
+    wallet?: { phone_number?: string } | null;
+    is_multi_wallet?: boolean | null;
+    multi_wallet_data?: any;
+  },
+  phoneNumbers: string[]
+): boolean {
+  if (!phoneNumbers || phoneNumbers.length === 0) return true;
+  const phoneSet = new Set(phoneNumbers);
+  if (req.is_multi_wallet && Array.isArray(req.multi_wallet_data)) {
+    const items = extractFundRequestWallets(req);
+    if (items.some((item: any) => item.phone_number && phoneSet.has(item.phone_number))) {
+      return true;
+    }
+  }
+  return Boolean(req.wallet?.phone_number && phoneSet.has(req.wallet.phone_number));
 }
 
 export function formatFundRequestTransferText(
